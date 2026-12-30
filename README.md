@@ -48,26 +48,17 @@ Beim Ausschalten startet Kolibri die beendeten Programme wieder, ohne Adminrecht
 
 ## Einrichten
 
-1. `kolibri-v0.1.0.zip` vom [Release](https://github.com/anelkoo/kolibri/releases) entpacken.
-2. PowerShell als Administrator im entpackten Ordner öffnen und ausführen:
+`Kolibri-Setup-<Version>.exe` starten. Das Setup installiert nach `C:\Program Files\Kolibri`, legt einen Eintrag im Startmenü an und startet Kolibri auf Wunsch bei der Anmeldung im Tray. Eine neue Version installierst du einfach darüber.
 
-```powershell
-powershell -ExecutionPolicy Bypass -File .\install.ps1
-```
-
-Das kopiert Kolibri nach `C:\Program Files\Kolibri`, legt einen Eintrag im Startmenü an und startet es künftig bei der Anmeldung im Tray.
+Entfernen kannst du es in den Windows-Einstellungen unter „Installierte Apps“. Dabei stellt Kolibri die Standardkurve, die Lüfterautomatik und das Profil Normal wieder ein und startet, was der Schlank-Modus beendet hat.
 
 ## Selbst bauen
 
 ```powershell
 cargo test
-cargo build --release
+.\installer\bauen.ps1
 ```
 
-Danach in einer PowerShell mit Adminrechten:
-
-```powershell
-.\install.ps1 -Exe .\target\release\kolibri.exe
-```
+Das Setup liegt danach in `dist`. Dafür brauchst du Rust und [Inno Setup 6](https://jrsoftware.org/isinfo.php).
 
 Der Test mit `cargo test -- --ignored` braucht Adminrechte. Er schließt und startet nur ein eigenes Testprogramm.

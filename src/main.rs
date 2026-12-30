@@ -1137,6 +1137,17 @@ fn shortcut(m: &MSG) -> bool {
     }
 }
 
+/// For the uninstaller: puts the laptop back on its own values and starts what lean mode closed.
+fn reset() -> windows::core::Result<()> {
+    if procs::mode() != Mode::Off { procs::lean_off(); }
+    hw::init_com()?;
+    let g = Gigabyte::connect()?;
+    // Every step is tried, even if one before it fails.
+    let done = [g.store_curve(&curve::DEFAULT, None), g.set_fan(Fan::Auto), g.set_profile(Profile::Normal)];
+    drop(g);
+    done.into_iter().collect()
+}
+
 fn main() -> windows::core::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let [kind @ (PICK_EXE | PICK_FOLDER), owner] = args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
@@ -1145,6 +1156,7 @@ fn main() -> windows::core::Result<()> {
     let has = |a: &str| args.iter().any(|x| x == a);
     unsafe {
         let elevated = IsUserAnAdmin().as_bool();
+        if has("--zuruecksetzen") { return reset(); }
         let class = w!("KolibriFenster");
         // Already running: ask that instance to open its window. Needs no admin rights.
         let show_running = || {
