@@ -11,7 +11,7 @@ use windows::core::{BSTR, Error, GUID, HSTRING, Result, w};
 pub enum Profile { Quiet, Normal, Boost }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Fan { Auto, Fixed(u8), Max }
+pub enum Fan { Auto, Quiet, Fixed(u8), Max }
 
 #[derive(Clone, Copy, Debug)]
 pub struct Status {
@@ -48,11 +48,11 @@ unsafe extern "system" {
 }
 
 /// Which profile the current values amount to, or None if something else set them.
-pub fn infer(overlay: GUID, gpu_140w: bool) -> Option<Profile> {
-    match (overlay, gpu_140w) {
-        (OVERLAY_SAVER, false) => Some(Profile::Quiet),
-        (OVERLAY_BALANCED, false) => Some(Profile::Normal),
-        (OVERLAY_BEST, true) => Some(Profile::Boost),
+pub fn infer(overlay: GUID, gpu_140w: bool, turbo: bool) -> Option<Profile> {
+    match (overlay, gpu_140w, turbo) {
+        (OVERLAY_SAVER, false, false) => Some(Profile::Quiet),
+        (OVERLAY_BALANCED, false, true) => Some(Profile::Normal),
+        (OVERLAY_BEST, true, true) => Some(Profile::Boost),
         _ => None,
     }
 }
@@ -67,8 +67,19 @@ fn win32(code: u32) -> Result<()> {
     windows::Win32::Foundation::WIN32_ERROR(code).ok()
 }
 
+pub fn cpu_turbo() -> bool {
+    unsafe {
+        let mut scheme: *mut GUID = std::ptr::null_mut();
+        if PowerGetActiveScheme(None, &mut scheme).is_err() { return true; }
+        let mut v = 2;
+        let _ = PowerReadACValueIndex(None, Some(scheme), Some(&SUB_PROCESSOR), Some(&BOOST_MODE), &mut v);
+        windows::Win32::Foundation::LocalFree(Some(windows::Win32::Foundation::HLOCAL(scheme as _)));
+        v != 0
+    }
+}
+
 /// 0 switches CPU turbo off, 2 is the aggressive mode this laptop ships with.
-fn set_cpu_boost(mode: u32) -> Result<()> {
+pub fn set_cpu_boost(mode: u32) -> Result<()> {
     unsafe {
         let mut scheme: *mut GUID = std::ptr::null_mut();
         win32(PowerGetActiveScheme(None, &mut scheme).0)?;
@@ -84,16 +95,8 @@ pub struct Gigabyte { svc: IWbemServices, get: BSTR, set: BSTR }
 
 impl Gigabyte {
     pub fn connect() -> Result<Self> {
-        unsafe {
-            let locator: IWbemLocator = CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER)?;
-            let e = BSTR::new();
-            let svc = locator.ConnectServer(&BSTR::from("ROOT\\WMI"), &e, &e, &e, 0, &e, None)?;
-            CoSetProxyBlanket(&svc, RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE, None,
-                RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE, None, EOAC_NONE)?;
-            let get = instance_path(&svc, "GB_WMIACPI_Get")?;
-            let set = instance_path(&svc, "GB_WMIACPI_Set")?;
-            Ok(Self { svc, get, set })
-        }
+        let svc = open_namespace()?;
+        Ok(Self { get: instance_path(&svc, "GB_WMIACPI_Get")?, set: instance_path(&svc, "GB_WMIACPI_Set")?, svc })
     }
 
     fn get(&self, method: &str) -> Result<u16> {
@@ -110,24 +113,14 @@ impl Gigabyte {
     }
 
     fn set(&self, method: &str, value: u8) -> Result<()> {
-        unsafe {
-            let mut class = None;
-            self.svc.GetObject(&BSTR::from("GB_WMIACPI_Set"), WBEM_GENERIC_FLAG_TYPE(0), None, Some(&mut class), None)?;
-            let mut signature = None;
-            class.ok_or_else(Error::empty)?.GetMethod(&HSTRING::from(method), 0, &mut signature, &mut None)?;
-            let args = signature.ok_or_else(Error::empty)?.SpawnInstance(0)?;
-            let mut v = VARIANT::default();
-            (*v.Anonymous.Anonymous).vt = VT_UI1;
-            (*v.Anonymous.Anonymous).Anonymous.bVal = value;
-            args.Put(w!("Data"), 0, &v, 0)?;
-            self.svc.ExecMethod(&self.set, &BSTR::from(method), WBEM_GENERIC_FLAG_TYPE(0), None, &args, None, None)
-        }
+        let args = set_args(&self.svc, method, value)?;
+        unsafe { self.svc.ExecMethod(&self.set, &BSTR::from(method), WBEM_GENERIC_FLAG_TYPE(0), None, &args, None, None) }
     }
 
     pub fn status(&self) -> Result<Status> {
         let fan = if self.get("GetFixedFanStatus")? == 1 {
             match duty_to_percent(self.get("GetFixedFanSpeed")? as u8) { 100 => Fan::Max, p => Fan::Fixed(p) }
-        } else { Fan::Auto };
+        } else if self.get("GetAutoFanStatus")? == 1 { Fan::Auto } else { Fan::Quiet };
         Ok(Status {
             cpu_temp: self.get("getCpuTemp")?,
             // The firmware returns the two RPM bytes in swapped order.
@@ -149,14 +142,19 @@ impl Gigabyte {
         // Set is inverted against Get: writing 1 gives 140 W and reads back as 0.
         self.set("SetDynamicBoostStatus", gpu)?;
         set_cpu_boost(boost)?;
-        win32(unsafe { PowerSetActiveOverlayScheme(overlay) })
+        win32(unsafe { PowerSetActiveOverlayScheme(overlay) })?;
+        // A speed the user fixed stays; otherwise the firmware curve follows the profile.
+        match self.status()?.fan {
+            Fan::Fixed(_) | Fan::Max => Ok(()),
+            _ => self.set_fan(if p == Profile::Quiet { Fan::Quiet } else { Fan::Auto }),
+        }
     }
 
     pub fn set_fan(&self, f: Fan) -> Result<()> {
         let percent = match f {
-            Fan::Auto => {
+            Fan::Auto | Fan::Quiet => {
                 // Try all three even if one fails, so the fans never stay half switched.
-                let r = [self.set("SetFixedFanStatus", 0), self.set("SetStepFanStatus", 0), self.set("SetAutoFanStatus", 1)];
+                let r = [self.set("SetFixedFanStatus", 0), self.set("SetStepFanStatus", 0), self.set("SetAutoFanStatus", (f == Fan::Auto) as u8)];
                 return r.into_iter().collect();
             }
             Fan::Fixed(p) => p,
@@ -173,6 +171,32 @@ impl Gigabyte {
 
     pub fn set_charge_stop(&self, percent: u8) -> Result<()> {
         self.set("SetChargeStop", percent.clamp(60, 100))
+    }
+}
+
+fn set_args(svc: &IWbemServices, method: &str, value: u8) -> Result<IWbemClassObject> {
+    unsafe {
+        let mut class = None;
+        svc.GetObject(&BSTR::from("GB_WMIACPI_Set"), WBEM_GENERIC_FLAG_TYPE(0), None, Some(&mut class), None)?;
+        let mut signature = None;
+        class.ok_or_else(Error::empty)?.GetMethod(&HSTRING::from(method), 0, &mut signature, &mut None)?;
+        let args = signature.ok_or_else(Error::empty)?.SpawnInstance(0)?;
+        let mut v = VARIANT::default();
+        (*v.Anonymous.Anonymous).vt = VT_UI1;
+        (*v.Anonymous.Anonymous).Anonymous.bVal = value;
+        args.Put(w!("Data"), 0, &v, 0)?;
+        Ok(args)
+    }
+}
+
+fn open_namespace() -> Result<IWbemServices> {
+    unsafe {
+        let locator: IWbemLocator = CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER)?;
+        let e = BSTR::new();
+        let svc = locator.ConnectServer(&BSTR::from("ROOT\\WMI"), &e, &e, &e, 0, &e, None)?;
+        CoSetProxyBlanket(&svc, RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE, None,
+            RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE, None, EOAC_NONE)?;
+        Ok(svc)
     }
 }
 
@@ -194,7 +218,9 @@ fn instance_path(svc: &IWbemServices, class: &str) -> Result<BSTR> {
 
 pub fn init_com() -> Result<()> {
     unsafe {
-        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        // Multithreaded on purpose: a single-threaded apartment handles window messages during
+        // every WMI call, and clicks arriving then would be lost.
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
         CoInitializeSecurity(None::<PSECURITY_DESCRIPTOR>, -1, None, None, RPC_C_AUTHN_LEVEL_DEFAULT,
             RPC_C_IMP_LEVEL_IMPERSONATE, None, EOAC_NONE, None)
     }
@@ -214,9 +240,21 @@ mod tests {
 
     #[test]
     fn profile_is_recognised_from_values() {
-        assert_eq!(infer(OVERLAY_BALANCED, false), Some(Profile::Normal));
-        assert_eq!(infer(OVERLAY_SAVER, false), Some(Profile::Quiet));
-        assert_eq!(infer(OVERLAY_BEST, true), Some(Profile::Boost));
-        assert_eq!(infer(OVERLAY_BALANCED, true), None);
+        assert_eq!(infer(OVERLAY_BALANCED, false, true), Some(Profile::Normal));
+        assert_eq!(infer(OVERLAY_SAVER, false, false), Some(Profile::Quiet));
+        assert_eq!(infer(OVERLAY_BEST, true, true), Some(Profile::Boost));
+        assert_eq!(infer(OVERLAY_BALANCED, true, true), None);
+        assert_eq!(infer(OVERLAY_BALANCED, false, false), None);
+    }
+
+    /// Only builds the arguments, nothing is sent. Runs on a Gigabyte laptop only.
+    #[test]
+    #[ignore]
+    fn set_arguments_fit_the_firmware_methods() {
+        init_com().unwrap();
+        let svc = open_namespace().unwrap();
+        for m in ["SetDynamicBoostStatus", "SetFixedFanStatus", "SetStepFanStatus", "SetAutoFanStatus", "SetFixedFanSpeed", "SetChargeStop"] {
+            if let Err(e) = set_args(&svc, m, 1) { panic!("{m}: {e}"); }
+        }
     }
 }

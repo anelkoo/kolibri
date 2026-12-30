@@ -114,9 +114,23 @@ pub fn groups(procs: &[Proc], ticked: &BTreeSet<String>) -> Vec<Group> {
 /// The ticked processes, and which of them have to be started again (not the children they spawn themselves).
 pub fn select<'a>(procs: &'a [Proc], ticked: &BTreeSet<String>) -> (Vec<&'a Proc>, Vec<&'a Proc>) {
     let hit: Vec<_> = procs.iter().filter(|p| ticked.contains(&p.name) && !is_protected(&p.path)).collect();
-    let pids: BTreeSet<_> = hit.iter().map(|p| p.pid).collect();
-    let roots = hit.iter().copied().filter(|p| p.service.is_none() && !pids.contains(&p.parent)).collect();
+    let roots = hit.iter().copied().filter(|p| p.service.is_none() && !started_by_app(procs, p)).collect();
     (hit, roots)
+}
+
+/// True if a program that is still running started this one, directly or through cmd.exe and the like.
+/// Such helpers are the job of that program; started on their own they would only leave empty consoles.
+fn started_by_app(procs: &[Proc], p: &Proc) -> bool {
+    let mut parent = p.parent;
+    for _ in 0..32 {
+        if parent == std::process::id() { return false; }
+        match procs.iter().find(|q| q.pid == parent) {
+            Some(q) if !is_protected(&q.path) => return true,
+            Some(q) if q.parent != parent => parent = q.parent,
+            _ => return false,
+        }
+    }
+    false
 }
 
 #[link(name = "ntdll", kind = "raw-dylib")]
@@ -396,11 +410,19 @@ mod tests {
     #[test]
     fn only_roots_are_restarted_and_services_separately() {
         let all = [p(5, 1, "D.exe", r"C:\D.exe", None), p(6, 5, "D.exe", r"C:\D.exe", None),
-            p(7, 2, "S.exe", r"C:\S.exe", Some("svc")), p(8, 1, "other.exe", r"C:\other.exe", None)];
+            p(7, 2, "S.exe", r"C:\S.exe", Some("svc")), p(8, 0, "other.exe", r"C:\other.exe", None)];
         let t = ["D.exe".to_string(), "S.exe".to_string()].into();
         let (hit, roots) = select(&all, &t);
         assert_eq!(hit.iter().map(|p| p.pid).collect::<Vec<_>>(), [5, 6, 7]);
         assert_eq!(roots.iter().map(|p| p.pid).collect::<Vec<_>>(), [5]);
+    }
+
+    #[test]
+    fn helpers_of_a_running_app_are_not_restarted() {
+        let all = [p(1, 0, "explorer.exe", r"C:\Windows\explorer.exe", None), p(2, 1, "claude.exe", r"C:\c\claude.exe", None),
+            p(3, 2, "cmd.exe", r"C:\Windows\System32\cmd.exe", None), p(4, 3, "node.exe", r"C:\n\node.exe", None)];
+        assert!(select(&all, &["node.exe".to_string()].into()).1.is_empty());
+        assert_eq!(select(&all, &["claude.exe".to_string()].into()).1.len(), 1);
     }
 
     #[test]

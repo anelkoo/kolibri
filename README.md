@@ -8,7 +8,7 @@ Entwickelt und getestet nur auf einem AORUS 15X ASF mit Windows 11. Andere Model
 
 | Bereich | Auswahl |
 |---|---|
-| Leistung | Leise (CPU-Turbo aus, GPU bis 115 W), Normal (115 W), Boost (140 W) |
+| Leistung | Leise (CPU-Turbo aus, ruhigere Lüfterkurve, GPU bis 115 W), Normal (115 W), Boost (140 W) |
 | Lüfter | Automatik, feste Drehzahl von 30 bis 99 %, Maximum |
 | Akku | Ladelimit von 60 bis 100 % |
 | Schlank | Beendet die angehakten Programme und Dienste, sie dürfen aber wieder starten |
@@ -21,6 +21,10 @@ Beim Ausschalten startet Kolibri die beendeten Programme wieder, ohne Adminrecht
 - Windows, Treiber, Audio und Defender lassen sich nicht auswählen.
 - Programme werden erst normal geschlossen. Bleibt ein Fenster offen, etwa wegen ungespeicherter Arbeit, lässt Kolibri das Programm in Ruhe.
 - Die Startsperre im Ultra-Modus prüft jede Sekunde. Ein gesperrtes Programm kann also kurz aufblitzen. Sie wirkt nur, solange Kolibri läuft.
+- Hilfsprozesse eines laufenden Programms, etwa `node` unter einem Editor, startet Kolibri nicht selbst neu. Das macht das jeweilige Programm.
+- Das GCC startet weiterhin bei der Anmeldung und kann bis zur ersten Änderung in Kolibri eigene Werte setzen.
+- Beim Beenden im Profil Leise schaltet Kolibri den CPU-Turbo wieder ein.
+- Die Temperaturwache kennt nur die CPU, eine GPU-Temperatur meldet die Schnittstelle nicht.
 - Eine feste Drehzahl endet ab 90 °C CPU-Temperatur und beim Beenden der App. Dann regelt wieder die Automatik.
 - Sobald du etwas an Leistung, Lüfter oder Akku änderst, beendet Kolibri das GCC. Beim Beenden von Kolibri startet es wieder.
 

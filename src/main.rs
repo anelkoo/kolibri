@@ -70,6 +70,7 @@ struct App {
     status: Option<Status>,
     profile: Option<Profile>,
     ticked: BTreeSet<String>,
+    rows: Vec<String>,
     lean_busy: bool,
     mode: Mode,
     spared: BTreeSet<u32>,
@@ -111,7 +112,7 @@ impl App {
         let (p, h) = procs::totals();
         self.text(COUNTS, &format!("{} Prozesse, {} Handles", procs::thousands(p), procs::thousands(h)));
         match self.gigabyte().and_then(|g| g.status()) {
-            Ok(s) => { self.status = Some(s); self.profile = hw::infer(hw::overlay(), s.gpu_140w); }
+            Ok(s) => { self.status = Some(s); self.profile = hw::infer(hw::overlay(), s.gpu_140w, hw::cpu_turbo()); }
             Err(e) => {
                 self.gb = None;
                 self.status = None;
@@ -144,7 +145,7 @@ impl App {
         };
         self.text(TEMP, &format!("{} °C", s.cpu_temp));
         self.text(RPM, &format!("Lüfter {} und {} U/min", procs::thousands(s.rpm.0 as u32), procs::thousands(s.rpm.1 as u32)));
-        check(FAN_AUTO, s.fan == Fan::Auto);
+        check(FAN_AUTO, matches!(s.fan, Fan::Auto | Fan::Quiet));
         check(FAN_FIXED, matches!(s.fan, Fan::Fixed(_)));
         check(FAN_MAX, s.fan == Fan::Max);
         self.enable(FAN_SLIDER, matches!(s.fan, Fan::Fixed(_)));
@@ -168,7 +169,7 @@ impl App {
         let r = self.gigabyte().and_then(f);
         self.text(MESSAGE, "");
         self.refresh();
-        if let Err(e) = r { self.text(MESSAGE, &format!("{what} nicht gesetzt: {}", e.message())); }
+        if let Err(e) = r { self.text(MESSAGE, &format!("{what} nicht gesetzt: {} ({:#010X})", e.message(), e.code().0)); }
         unsafe {
             if matches!(self.status, Some(Status { fan: Fan::Fixed(_), .. })) { SetTimer(Some(self.hwnd), TIMER_FAN_GUARD, 3000, None); }
             else { let _ = KillTimer(Some(self.hwnd), TIMER_FAN_GUARD); }
@@ -189,7 +190,7 @@ impl App {
         self.send(LEAN_LIST, WM_SETREDRAW, 0, 0);
         self.send(LEAN_LIST, LVM_DELETEALLITEMS, 0, 0);
         for (i, g) in groups.iter().enumerate() {
-            let cells = [g.name.trim_end_matches(".exe").to_string(), g.count.to_string(), procs::thousands(g.handles)];
+            let cells = [label(&g.name).to_string(), g.count.to_string(), procs::thousands(g.handles)];
             for (col, cell) in cells.iter().enumerate() {
                 let mut wide: Vec<u16> = cell.encode_utf16().chain([0]).collect();
                 let item = LVITEMW { mask: LVIF_TEXT, iItem: i as i32, iSubItem: col as i32, pszText: PWSTR(wide.as_mut_ptr()), ..Default::default() };
@@ -200,6 +201,7 @@ impl App {
                 self.send(LEAN_LIST, LVM_SETITEMSTATE, i, &item as *const _ as isize);
             }
         }
+        self.rows = groups.into_iter().map(|g| g.name).collect();
         self.send(LEAN_LIST, WM_SETREDRAW, 1, 0);
         self.show_mode();
     }
@@ -226,10 +228,7 @@ impl App {
     fn can_switch(&self) -> bool { self.elevated && !self.lean_busy && (self.mode != Mode::Off || !self.ticked.is_empty()) }
 
     fn list_ticked(&mut self, row: i32, on: bool) {
-        let mut buf = [0u16; 260];
-        let item = LVITEMW { iSubItem: 0, pszText: PWSTR(buf.as_mut_ptr()), cchTextMax: 260, ..Default::default() };
-        let n = self.send(LEAN_LIST, LVM_GETITEMTEXTW, row as usize, &item as *const _ as isize) as usize;
-        let name = format!("{}.exe", String::from_utf16_lossy(&buf[..n]));
+        let Some(name) = self.rows.get(row as usize).cloned() else { return };
         if on { self.ticked.insert(name); } else { self.ticked.remove(&name); }
         if let Err(e) = procs::save_ticked(&self.ticked) { self.text(MESSAGE, &format!("Auswahl nicht gespeichert: {e}")); }
         // With the block on, a new tick closes the program politely first; removing one frees it at once.
@@ -263,7 +262,10 @@ impl App {
             QUIET => self.apply("Profil Leise", |g| g.set_profile(Profile::Quiet)),
             NORMAL => self.apply("Profil Normal", |g| g.set_profile(Profile::Normal)),
             BOOST => self.apply("Profil Boost", |g| g.set_profile(Profile::Boost)),
-            FAN_AUTO => self.apply("Lüfterautomatik", |g| g.set_fan(Fan::Auto)),
+            FAN_AUTO => {
+                let curve = if self.profile == Some(Profile::Quiet) { Fan::Quiet } else { Fan::Auto };
+                self.apply("Lüfterautomatik", |g| g.set_fan(curve))
+            }
             FAN_FIXED => { let p = self.slider(FAN_SLIDER); self.apply("Feste Drehzahl", |g| g.set_fan(Fan::Fixed(p.min(99)))) }
             FAN_MAX => self.apply("Volle Drehzahl", |g| g.set_fan(Fan::Max)),
             LEAN_OFF => self.switch(Mode::Off),
@@ -347,6 +349,8 @@ impl App {
         if matches!(self.gigabyte().and_then(|g| g.status()), Ok(Status { fan: Fan::Fixed(_), .. })) {
             let _ = self.gigabyte().and_then(|g| g.set_fan(Fan::Auto));
         }
+        // No other program would switch the turbo on again.
+        if self.elevated && !hw::cpu_turbo() { let _ = hw::set_cpu_boost(2); }
         if self.closed_gcc { procs::start_gcc(); self.closed_gcc = false; }
         self.tray(NIM_DELETE);
     }
@@ -425,6 +429,11 @@ struct TempBrush(HBRUSH);
 #[allow(non_snake_case)]
 fn CreateTemp(c: COLORREF) -> TempBrush { TempBrush(unsafe { CreateSolidBrush(c) }) }
 impl Drop for TempBrush { fn drop(&mut self) { unsafe { let _ = DeleteObject(self.0.into()); } } }
+
+fn label(name: &str) -> &str {
+    let cut = name.len().saturating_sub(4);
+    if name.get(cut..).is_some_and(|e| e.eq_ignore_ascii_case(".exe")) { &name[..cut] } else { name }
+}
 
 fn low(v: usize) -> i32 { (v & 0xFFFF) as i32 }
 
@@ -525,7 +534,7 @@ fn main() -> windows::core::Result<()> {
             return Ok(());
         }
         let class = w!("KolibriFenster");
-        let _once = CreateMutexW(None, false, if elevated { w!("KolibriEinmal") } else { w!("KolibriAnsicht") })?;
+        let _once = CreateMutexW(None, false, if elevated { w!("KolibriEinzeln") } else { w!("KolibriAnsicht") })?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
             if let Ok(h) = FindWindowW(class, None) { let _ = PostMessageW(Some(h), WM_COMMAND, WPARAM(OPEN as usize), LPARAM(0)); }
             return Ok(());
@@ -578,7 +587,7 @@ fn main() -> windows::core::Result<()> {
         SetWindowPos(hwnd, None, work.right - w - gap, (work.bottom - h - gap).max(work.top), w, h, SWP_NOZORDER | SWP_NOACTIVATE)?;
 
         APP.with(|a| *a.borrow_mut() = Some(App {
-            hwnd, elevated, gb: None, status: None, profile: None, ticked: procs::load_ticked(), lean_busy: false, mode: procs::mode(), spared: BTreeSet::new(),
+            hwnd, elevated, gb: None, status: None, profile: None, ticked: procs::load_ticked(), rows: vec![], lean_busy: false, mode: procs::mode(), spared: BTreeSet::new(),
             closed_gcc: false, colors: colors(), fonts: vec![], icon,
         }));
         app(|a| {
@@ -608,6 +617,8 @@ fn main() -> windows::core::Result<()> {
         while GetMessageW(&mut m, None, 0, 0).as_bool() {
             if !IsDialogMessageW(hwnd, &m).as_bool() { let _ = TranslateMessage(&m); DispatchMessageW(&m); }
         }
+        // Release the WMI connection here. Left to thread cleanup it blocks and the process never ends.
+        drop(APP.with(|a| a.take()));
         Ok(())
     }
 }
