@@ -71,10 +71,32 @@ fn snapshot(mut each: impl FnMut(&PROCESSENTRY32W, String)) {
     }
 }
 
-fn names() -> Vec<(u32, String)> {
+pub fn names() -> Vec<(u32, String)> {
     let mut v = Vec::new();
     snapshot(|e, name| v.push((e.th32ProcessID, name)));
     v
+}
+
+/// Empty if the process is protected or already gone.
+pub fn path_of(pid: u32) -> String {
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return String::new() };
+        let h = Owned(h);
+        let (mut b, mut n) = ([0u16; 1024], 1024);
+        if QueryFullProcessImageNameW(h.0, PROCESS_NAME_WIN32, PWSTR(b.as_mut_ptr()), &mut n).is_ok() { String::from_utf16_lossy(&b[..n as usize]) } else { String::new() }
+    }
+}
+
+/// The ticked entries without those that would close one of the processes or what started them,
+/// such as the launcher of a game.
+pub fn sparing(ticked: &BTreeSet<String>, procs: &[Proc], pids: &BTreeSet<u32>) -> BTreeSet<String> {
+    let mut keep: Vec<&Proc> = procs.iter().filter(|p| pids.contains(&p.pid)).collect();
+    let mut i = 0;
+    while i < keep.len() {
+        if let Some(parent) = procs.iter().find(|q| q.pid == keep[i].parent && !keep.iter().any(|k| k.pid == q.pid)) { keep.push(parent); }
+        i += 1;
+    }
+    ticked.iter().filter(|t| !keep.iter().any(|p| covers(t, p))).cloned().collect()
 }
 
 pub fn list() -> Vec<Proc> {
@@ -447,6 +469,14 @@ mod tests {
         let (hit, roots) = select(&all, &t);
         assert_eq!(hit.iter().map(|p| p.pid).collect::<Vec<_>>(), [5, 6, 7]);
         assert_eq!(roots.iter().map(|p| p.pid).collect::<Vec<_>>(), [5]);
+    }
+
+    #[test]
+    fn a_game_and_its_launcher_are_spared() {
+        let all = [p(1, 0, "Steam.exe", r"C:\S\Steam.exe", None), p(2, 1, "spiel.exe", r"C:\S\g\spiel.exe", None), p(3, 0, "Discord.exe", r"C:\D\Discord.exe", None)];
+        let t: BTreeSet<String> = ["Steam.exe", "Discord.exe", r"C:\S\"].map(String::from).into();
+        assert_eq!(sparing(&t, &all, &[2].into()), ["Discord.exe".to_string()].into());
+        assert_eq!(sparing(&t, &all, &BTreeSet::new()), t);
     }
 
     #[test]

@@ -134,13 +134,15 @@ pub fn flat(dc: HDC, r: &RECT, c: COLORREF) {
 }
 
 pub fn text(dc: HDC, s: &str, mut r: RECT, c: COLORREF, align: DRAW_TEXT_FORMAT) {
-    let mut wide: Vec<u16> = s.encode_utf16().collect();
+    // DT_PATH_ELLIPSIS looks past the end of the text, so there is room and a zero behind it.
+    let len = s.encode_utf16().count();
+    let mut wide: Vec<u16> = s.encode_utf16().chain([0; 8]).collect();
     unsafe {
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, c);
         // Of a long path the last part matters most.
         let cut = if s.contains('\\') { DT_PATH_ELLIPSIS } else { DT_END_ELLIPSIS };
-        DrawTextW(dc, &mut wide, &mut r, align | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | cut);
+        DrawTextW(dc, &mut wide[..len], &mut r, align | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | cut);
     }
 }
 
@@ -229,6 +231,30 @@ pub fn section(dc: HDC, r: RECT, scale: impl Fn(i32) -> i32, s: Section) {
     text(dc, s.note, RECT { left: left + scale(12) + size.cx, right: s.right - scale(140), ..r }, c.muted, DT_LEFT);
 }
 
+fn check_box(p: &Painter, left: i32, mid: i32, scale: &impl Fn(i32) -> i32, checked: bool, locked: bool) {
+    let c = colors();
+    let size = scale(16);
+    let b = RECT { left, top: mid - size / 2, right: left + size, bottom: mid - size / 2 + size };
+    if checked {
+        p.fill(&b, scale(4), if locked { c.muted } else { c.accent });
+        let at = |x: i32, y: i32| POINT { x: b.left + size * x / 16, y: b.top + size * y / 16 };
+        p.lines(&[at(4, 8), at(7, 11), at(12, 5)], scale(2), if locked { c.card } else { c.on_accent }, false);
+    } else {
+        p.outline(&b, scale(4), scale(1).max(1), c.muted);
+    }
+}
+
+/// A checkbox with its text, outside of the list.
+pub fn check(dc: HDC, r: RECT, scale: impl Fn(i32) -> i32, surface: COLORREF, look: Look) {
+    let c = colors();
+    flat(dc, &r, surface);
+    let p = Painter::new(dc);
+    check_box(&p, r.left + scale(2), (r.top + r.bottom) / 2, &scale, look.checked, look.disabled);
+    if look.focus { p.outline(&r, scale(6), scale(2), c.text); }
+    drop(p);
+    text(dc, look.label, RECT { left: r.left + scale(28), ..r }, if look.disabled { c.muted } else { c.text }, DT_LEFT);
+}
+
 pub fn row(dc: HDC, r: RECT, scale: impl Fn(i32) -> i32, row: Row) {
     let c = colors();
     flat(dc, &r, c.card);
@@ -236,16 +262,7 @@ pub fn row(dc: HDC, r: RECT, scale: impl Fn(i32) -> i32, row: Row) {
     let body = RECT { top: r.top + scale(1), bottom: r.bottom - scale(1), right: row.right[1] + scale(8), ..r };
     if row.selected { p.fill(&body, scale(6), c.control); }
     if row.focus { p.outline(&body, scale(6), scale(2), c.accent); }
-    let (size, mid) = (scale(16), (r.top + r.bottom) / 2);
-    let left = r.left + (scale(CHECK_WIDTH) - size) / 2;
-    let b = RECT { left, top: mid - size / 2, right: left + size, bottom: mid - size / 2 + size };
-    if row.checked {
-        p.fill(&b, scale(4), if row.locked { c.muted } else { c.accent });
-        let at = |x: i32, y: i32| POINT { x: b.left + size * x / 16, y: b.top + size * y / 16 };
-        p.lines(&[at(4, 8), at(7, 11), at(12, 5)], scale(2), if row.locked { c.card } else { c.on_accent }, false);
-    } else {
-        p.outline(&b, scale(4), scale(1).max(1), c.muted);
-    }
+    check_box(&p, r.left + (scale(CHECK_WIDTH) - scale(16)) / 2, (r.top + r.bottom) / 2, &scale, row.checked, row.locked);
     drop(p);
     let color = if row.locked { c.muted } else { c.text };
     text(dc, row.cells[0], RECT { left: r.left + scale(CHECK_WIDTH + 2), right: row.right[0] - scale(60), ..r }, color, DT_LEFT);

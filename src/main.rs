@@ -1,5 +1,7 @@
 #![windows_subsystem = "windows"]
+mod autostart;
 mod curve;
+mod games;
 mod hw;
 mod kinds;
 mod procs;
@@ -15,6 +17,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::HiDpi::*;
@@ -33,6 +36,7 @@ const TIMER_STATUS: usize = 1;
 const TIMER_FAN_GUARD: usize = 2;
 const TIMER_BLOCK: usize = 3;
 const TIMER_SETTLE: usize = 4;
+const TIMER_GAME: usize = 5;
 
 const QUIET: i32 = 10; const NORMAL: i32 = 11; const BOOST: i32 = 12;
 const FAN_AUTO: i32 = 20; const FAN_FIXED: i32 = 21; const FAN_MAX: i32 = 22; const FAN_SLIDER: i32 = 23;
@@ -43,33 +47,35 @@ const ADD_EXE: i32 = 45; const ADD_FOLDER: i32 = 46; const REMOVE: i32 = 47;
 const OPEN: i32 = 50; const QUIT: i32 = 51;
 const TEMP: i32 = 60; const RPM: i32 = 61; const COUNTS: i32 = 62; const MESSAGE: i32 = 63;
 const FAN_LABEL: i32 = 64; const CHARGE_LABEL: i32 = 65; const PROFILE_HINT: i32 = 66; const HEADING: i32 = 70;
-const COL_NAME: i32 = 79; const COL_COUNT: i32 = 80; const COL_HANDLES: i32 = 81; const TICKED: i32 = 82; const SEARCH: i32 = 83; const SEARCH_LABEL: i32 = 84;
+const COL_NAME: i32 = 79; const COL_COUNT: i32 = 80; const COL_HANDLES: i32 = 81; const TICKED: i32 = 82; const SEARCH: i32 = 83; const SEARCH_LABEL: i32 = 84; const PAGE_HINT: i32 = 85;
+const PAGE_LEAN: i32 = 90; const PAGE_GAMES: i32 = 91; const PAGE_START: i32 = 92; const BATTERY_AUTO: i32 = 93;
 const SS_RIGHT: u32 = 2;
 
 /// Buttons that belong together and are drawn as one control.
 const SEGMENTS: [&[i32]; 3] = [&[QUIET, NORMAL, BOOST], &[FAN_AUTO, FAN_CURVE, FAN_FIXED, FAN_MAX], &[LEAN_OFF, LEAN, ULTRA]];
 
+/// What the list on the right shows.
+const PAGES: [i32; 3] = [PAGE_LEAN, PAGE_GAMES, PAGE_START];
+
 /// Client sizes at 100 % scaling: the tray window, the app window and its minimum.
 const TRAY: (i32, i32) = (320, 424);
-const APP_SIZE: (i32, i32) = (1000, 640);
-const APP_MIN: (i32, i32) = (840, 624);
+const APP_SIZE: (i32, i32) = (1000, 680);
+const APP_MIN: (i32, i32) = (840, 656);
 const APP_STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_OVERLAPPEDWINDOW.0 | WS_CLIPCHILDREN.0);
 
-/// A line of the list: the heading of a category, or a program.
-struct Row { kind: Kind, program: Option<Group>, section: Section }
+/// A line of the list: the heading of a category if it has no id, or an entry.
+struct Row { kind: Kind, id: Option<String>, cells: [String; 3], ticked: bool, section: Section }
 
-/// For headings: how many programs the category has, how many are ticked, and whether it is open.
+/// For headings: how many entries the category has, how many are ticked, and whether it is open.
 #[derive(Clone, Copy, PartialEq, Default)]
 struct Section { count: usize, ticked: usize, open: bool }
 
-impl Row {
-    fn key(&self) -> (Kind, Option<&str>) { (self.kind, self.program.as_ref().map(|g| g.name.as_str())) }
-    fn cells(&self) -> [String; 3] {
-        match &self.program {
-            Some(g) => [procs::label(&g.name).into(), g.count.to_string(), procs::thousands(g.handles)],
-            // Only for screen readers, the heading is drawn from its parts.
-            None => [format!("{}, {}, {}", self.kind.title(), if self.section.open { "aufgeklappt" } else { "zugeklappt" }, self.section), String::new(), String::new()],
-        }
+/// Title and explanation of a category.
+fn heading(page: i32, kind: Kind) -> (&'static str, &'static str) {
+    match (page, kind) {
+        (PAGE_START, Kind::Risky) => ("Nicht empfohlen", "Sicherheit, Treiber und Ähnliches"),
+        (PAGE_START, _) => ("Programme", "kannst du abschalten"),
+        _ => (kind.title(), kind.note()),
     }
 }
 
@@ -88,10 +94,21 @@ struct App {
     /// All programs, and those that match the search and are in the list.
     programs: Vec<Group>,
     rows: Vec<Row>,
+    /// Which of PAGES the list shows.
+    page: i32,
+    starts: Vec<autostart::Entry>,
+    games: games::Games,
+    /// Set while a game runs: whether the game mode has switched lean mode on.
+    game: Option<bool>,
+    /// How many looks in a row found no game.
+    game_gone: u8,
+    /// Whether to use Leise on battery, and whether the laptop is on battery.
+    battery_auto: bool,
+    on_battery: bool,
     /// Programs and folders the user added.
     own: BTreeSet<String>,
     /// Categories the user has closed. A search shows all of them open.
-    folded: BTreeSet<Kind>,
+    folded: BTreeSet<(i32, Kind)>,
     lean_busy: bool,
     mode: Mode,
     spared: BTreeSet<u32>,
@@ -200,8 +217,11 @@ impl App {
         if let Fan::Fixed(p) = s.fan { self.fixed = p; }
         // Leave a slider alone while it is being dragged.
         if unsafe { GetCapture() }.is_invalid() {
-            self.send(FAN_SLIDER, TBM_SETPOS, 1, self.fixed as isize);
-            self.send(CHARGE_SLIDER, TBM_SETPOS, 1, s.charge_stop as isize);
+            for (id, v) in [(FAN_SLIDER, self.fixed), (CHARGE_SLIDER, s.charge_stop)] {
+                if self.send(id, WM_USER, 0, 0) == v as isize { continue; } // TBM_GETPOS
+                self.send(id, TBM_SETPOS, 1, v as isize);
+                self.each(id, |h| unsafe { let _ = InvalidateRect(Some(h), None, false); });
+            }
             self.text(CHARGE_LABEL, &format!("Laden bis {} %", s.charge_stop));
             self.fan_label();
         }
@@ -280,14 +300,81 @@ impl App {
         if self.profile == Some(p) && let Err(e) = p.save() { self.text(MESSAGE, &format!("Profil nicht gespeichert: {e}")); }
     }
 
+    /// The profile that should apply now.
+    fn target(&self) -> Option<Profile> { games::target(self.game.is_some(), self.on_battery && self.battery_auto, Profile::load()) }
+
+    fn apply_target(&mut self) {
+        if !self.elevated { return; }
+        self.refresh();
+        if let Some(p) = self.target() && self.profile != Some(p) { self.apply("Profil", |g| g.set_profile(p)); }
+    }
+
+    /// Before the first automatic change: remember the current profile as the one to come back to.
+    fn keep_profile(&mut self) {
+        self.refresh();
+        if Profile::load().is_none() { let _ = self.profile.unwrap_or(Profile::Normal).save(); }
+    }
+
     /// After sign-in and standby the laptop may be back on its own values, or on those of GCC.
     fn restore(&mut self) {
-        let (profile, (_, curve)) = (Profile::load(), curve::load());
-        if !self.elevated || (profile.is_none() && !curve) { return; }
+        if !self.elevated { return; }
+        self.on_battery = on_battery();
+        if self.on_battery && self.battery_auto { self.keep_profile(); }
+        let curve = curve::load().1;
+        if self.target().is_none() && !curve { return; }
         self.take_control();
-        self.refresh();
-        if let Some(p) = profile && self.profile != Some(p) { self.apply("Profil", |g| g.set_profile(p)); }
+        self.apply_target();
         if curve { self.stored = None; self.apply_curve(); }
+    }
+
+    fn power_changed(&mut self) {
+        let now = on_battery();
+        if now == self.on_battery || !self.elevated { return; }
+        self.on_battery = now;
+        if !self.battery_auto { return; }
+        if now { self.keep_profile(); }
+        self.apply_target();
+    }
+
+    fn game_timer(&self) {
+        unsafe {
+            if self.elevated && (self.games.any() || self.game.is_some()) { SetTimer(Some(self.hwnd), TIMER_GAME, 2000, None); }
+            else { let _ = KillTimer(Some(self.hwnd), TIMER_GAME); }
+        }
+    }
+
+    fn set_game(&mut self, game: Option<bool>) {
+        self.game = game;
+        self.game_gone = 0;
+        if let Err(e) = games::save_active(game) { self.text(MESSAGE, &format!("Spielmodus nicht gespeichert: {e}")); }
+    }
+
+    fn watch_games(&mut self) {
+        if self.lean_busy { return; }
+        let found = self.games.poll().map(|n| procs::label(n).to_string());
+        match (self.game, found) {
+            (None, Some(name)) => {
+                self.keep_profile();
+                let ticked = procs::sparing(&self.ticked, &procs::list(), &self.games.pids());
+                let lean = self.mode == Mode::Off && !ticked.is_empty();
+                self.set_game(Some(lean));
+                self.apply_target();
+                self.text(MESSAGE, &format!("{name} läuft, Spielmodus an."));
+                if lean { self.start_switch(Mode::Lean, ticked); }
+            }
+            (Some(_), Some(_)) => return self.game_gone = 0,
+            // Some games start themselves again, so wait a moment before going back.
+            (Some(_), None) if self.game_gone < 2 => return self.game_gone += 1,
+            (Some(lean), None) => {
+                self.set_game(None);
+                self.apply_target();
+                self.text(MESSAGE, "Spiel beendet, alles wieder wie vorher.");
+                if lean && self.mode == Mode::Lean { self.switch(Mode::Off); }
+                self.game_timer();
+            }
+            (None, None) => return,
+        }
+        self.show_mode();
     }
 
     fn fan_guard(&mut self) {
@@ -300,48 +387,81 @@ impl App {
     }
 
     fn read_programs(&mut self) {
-        self.programs = procs::groups(&procs::list(), &self.ticked, &self.own);
+        match self.page {
+            PAGE_LEAN => self.programs = procs::groups(&procs::list(), &self.ticked, &self.own),
+            PAGE_START => self.starts = autostart::list(),
+            _ => {}
+        }
         self.show_programs();
+    }
+
+    /// The entries of the current page, without headings.
+    fn entries(&self, query: &str) -> Vec<Row> {
+        let row = |kind, id: &str, cells, ticked| Row { kind, id: Some(id.into()), cells, ticked, section: Section::default() };
+        match self.page {
+            PAGE_GAMES => self.games.list.iter().map(|(e, on)| row(Kind::Own, e, [procs::label(e).into(), String::new(), String::new()], *on)).collect(),
+            PAGE_START => self.starts.iter().map(|e| row(e.kind, &e.id, [e.name.clone(), String::new(), if e.for_all { "für alle".into() } else { String::new() }], e.on)).collect(),
+            _ => procs::filter(&self.programs, query).iter()
+                .map(|g| row(g.kind, &g.name, [procs::label(&g.name).into(), g.count.to_string(), procs::thousands(g.handles)], self.ticked.contains(&g.name))).collect(),
+        }
     }
 
     fn show_programs(&mut self) {
         if window().is_invalid() { return; }
         let mut buf = [0u16; 128];
         let n = unsafe { GetDlgItem(Some(window()), SEARCH).map_or(0, |h| GetWindowTextW(h, &mut buf)) } as usize;
-        let mut rows: Vec<Row> = vec![];
         let query = String::from_utf16_lossy(&buf[..n]);
-        let found = procs::filter(&self.programs, &query);
-        for part in found.chunk_by(|a, b| a.kind == b.kind) {
-            let kind = part[0].kind;
-            let open = !self.folded.contains(&kind) || !query.trim().is_empty();
-            let section = Section { count: part.len(), ticked: part.iter().filter(|g| self.ticked.contains(&g.name)).count(), open };
-            rows.push(Row { kind, program: None, section });
-            if open { rows.extend(part.iter().map(|g| Row { kind, program: Some(g.clone()), section: Section::default() })); }
+        let mut rows = self.entries(&query);
+        if self.page != PAGE_GAMES {
+            let searching = self.page == PAGE_LEAN && !query.trim().is_empty();
+            let mut with_headings: Vec<Row> = vec![];
+            for r in rows {
+                if with_headings.last().is_none_or(|l| l.kind != r.kind) {
+                    let open = searching || !self.folded.contains(&(self.page, r.kind));
+                    with_headings.push(Row { kind: r.kind, id: None, cells: Default::default(), ticked: false, section: Section { open, ..Default::default() } });
+                }
+                with_headings.push(r);
+            }
+            for i in 0..with_headings.len() {
+                if with_headings[i].id.is_some() { continue; }
+                let kind = with_headings[i].kind;
+                let part = || with_headings.iter().filter(|r| r.kind == kind && r.id.is_some());
+                let section = Section { count: part().count(), ticked: part().filter(|r| r.ticked).count(), ..with_headings[i].section };
+                // Only for screen readers, the heading is drawn from its parts.
+                with_headings[i].cells[0] = format!("{}, {}, {}", heading(self.page, kind).0, if section.open { "aufgeklappt" } else { "zugeklappt" }, section);
+                with_headings[i].section = section;
+            }
+            let closed: BTreeSet<Kind> = with_headings.iter().filter(|r| r.id.is_none() && !r.section.open).map(|r| r.kind).collect();
+            with_headings.retain(|r| r.id.is_none() || !closed.contains(&r.kind));
+            rows = with_headings;
         }
-        let same = rows.iter().map(Row::key).eq(self.rows.iter().map(Row::key)) && self.send(LEAN_LIST, LVM_GETITEMCOUNT, 0, 0) == rows.len() as isize;
+        let same = rows.iter().map(|r| (r.kind, &r.id)).eq(self.rows.iter().map(|r| (r.kind, &r.id))) && self.send(LEAN_LIST, LVM_GETITEMCOUNT, 0, 0) == rows.len() as isize;
         let set = |i: usize, col: usize, s: &str, msg: u32| {
             let mut wide: Vec<u16> = s.encode_utf16().chain([0]).collect();
             let item = LVITEMW { mask: LVIF_TEXT, iItem: i as i32, iSubItem: col as i32, pszText: PWSTR(wide.as_mut_ptr()), ..Default::default() };
             self.send(LEAN_LIST, msg, 0, &item as *const _ as isize);
         };
+        // 0 is no checkbox at all, for headings.
+        let tick = |i: usize, row: &Row| {
+            let image = if row.id.is_none() { 0 } else if row.ticked { 2 } else { 1 };
+            let item = LVITEMW { stateMask: LVIS_STATEIMAGEMASK, state: LIST_VIEW_ITEM_STATE_FLAGS(image << 12), ..Default::default() };
+            self.send(LEAN_LIST, LVM_SETITEMSTATE, i, &item as *const _ as isize);
+        };
         if same {
             for (i, (new, old)) in rows.iter().zip(&self.rows).enumerate() {
-                if new.program == old.program && new.section == old.section { continue; }
-                for (col, s) in new.cells().iter().enumerate() { set(i, col, s, LVM_SETITEMW); }
+                for col in 0..3 { if new.cells[col] != old.cells[col] { set(i, col, &new.cells[col], LVM_SETITEMW); } }
+                if new.id.is_some() && new.ticked != old.ticked { tick(i, new); }
             }
         } else {
-            let top = self.rows.get(self.send(LEAN_LIST, LVM_GETTOPINDEX, 0, 0) as usize).map(|r| (r.kind, r.program.as_ref().map(|g| g.name.clone())));
+            let top = self.rows.get(self.send(LEAN_LIST, LVM_GETTOPINDEX, 0, 0) as usize).map(|r| (r.kind, r.id.clone()));
             self.send(LEAN_LIST, WM_SETREDRAW, 0, 0);
             self.send(LEAN_LIST, LVM_DELETEALLITEMS, 0, 0);
             for (i, row) in rows.iter().enumerate() {
-                for (col, s) in row.cells().iter().enumerate() { set(i, col, s, if col == 0 { LVM_INSERTITEMW } else { LVM_SETITEMW }); }
-                // 0 is no checkbox at all, for headings.
-                let image = match &row.program { None => 0, Some(g) if self.ticked.contains(&g.name) => 2, Some(_) => 1 };
-                let item = LVITEMW { stateMask: LVIS_STATEIMAGEMASK, state: LIST_VIEW_ITEM_STATE_FLAGS(image << 12), ..Default::default() };
-                self.send(LEAN_LIST, LVM_SETITEMSTATE, i, &item as *const _ as isize);
+                for (col, s) in row.cells.iter().enumerate() { set(i, col, s, if col == 0 { LVM_INSERTITEMW } else { LVM_SETITEMW }); }
+                tick(i, row);
             }
             // Keep the place the user has scrolled to.
-            if let Some(i) = rows.iter().position(|r| top.as_ref().is_some_and(|(k, n)| r.key() == (*k, n.as_deref()))) {
+            if let Some(i) = rows.iter().position(|r| top.as_ref().is_some_and(|(k, id)| r.kind == *k && r.id == *id)) {
                 self.send(LEAN_LIST, LVM_ENSUREVISIBLE, rows.len() - 1, 0);
                 self.send(LEAN_LIST, LVM_ENSUREVISIBLE, i, 0);
             }
@@ -354,9 +474,9 @@ impl App {
 
     /// Opens or closes a category and stays on its heading.
     fn fold(&mut self, row: usize) {
-        let Some(kind) = self.rows.get(row).filter(|r| r.program.is_none()).map(|r| r.kind) else { return };
-        if self.send(SEARCH, WM_GETTEXTLENGTH, 0, 0) > 0 { return; }
-        if !self.folded.remove(&kind) { self.folded.insert(kind); }
+        let Some(kind) = self.rows.get(row).filter(|r| r.id.is_none()).map(|r| r.kind) else { return };
+        if self.page == PAGE_LEAN && self.send(SEARCH, WM_GETTEXTLENGTH, 0, 0) > 0 { return; }
+        if !self.folded.remove(&(self.page, kind)) { self.folded.insert((self.page, kind)); }
         self.show_programs();
         let Some(i) = self.rows.iter().position(|r| r.kind == kind) else { return };
         let bits = LIST_VIEW_ITEM_STATE_FLAGS(LVIS_FOCUSED.0 | LVIS_SELECTED.0);
@@ -368,7 +488,7 @@ impl App {
     /// The own entry that is selected in the list.
     fn selected_own(&self) -> Option<String> {
         let i = self.send(LEAN_LIST, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize);
-        self.rows.get(i as usize).filter(|r| r.kind == Kind::Own).and_then(|r| r.program.as_ref()).map(|g| g.name.clone())
+        self.rows.get(i as usize).filter(|r| r.kind == Kind::Own).and_then(|r| r.id.clone())
     }
 
     fn show_remove(&self) { self.enable(REMOVE, !self.list_locked() && self.selected_own().is_some()); }
@@ -377,14 +497,19 @@ impl App {
         let msg = match kinds::entry_for(path, folder) {
             Err(why) => why.to_string(),
             Ok(entry) => {
-                self.own.insert(entry.clone());
-                self.folded.remove(&Kind::Own);
-                match kinds::save_own(&self.own) {
-                    Ok(()) => format!("{} hinzugefügt. Zum Beenden anhaken.", procs::label(&entry)),
-                    Err(e) => format!("Eigene Einträge nicht gespeichert: {e}"),
-                }
+                let name = procs::label(&entry).to_string();
+                let (saved, then) = if self.page == PAGE_GAMES {
+                    self.games.list.insert(entry, true);
+                    (self.games.save(), "")
+                } else {
+                    self.own.insert(entry);
+                    self.folded.remove(&(PAGE_LEAN, Kind::Own));
+                    (kinds::save_own(&self.own), " Zum Beenden anhaken.")
+                };
+                match saved { Ok(()) => format!("{name} hinzugefügt.{then}"), Err(e) => format!("Einträge nicht gespeichert: {e}") }
             }
         };
+        self.game_timer();
         self.read_programs();
         self.send(LEAN_LIST, LVM_ENSUREVISIBLE, 0, 0); // own entries are at the top
         self.text(MESSAGE, &msg);
@@ -393,12 +518,31 @@ impl App {
     fn remove_own(&mut self) {
         let Some(name) = self.selected_own() else { return };
         if self.list_locked() { return; }
-        self.own.remove(&name);
-        self.ticked.remove(&name);
-        self.seen.clear();
-        let saved = kinds::save_own(&self.own).and_then(|_| procs::save_ticked(&self.ticked));
+        let saved = if self.page == PAGE_GAMES {
+            self.games.list.remove(&name);
+            self.games.save()
+        } else {
+            self.own.remove(&name);
+            self.ticked.remove(&name);
+            self.seen.clear();
+            kinds::save_own(&self.own).and_then(|_| procs::save_ticked(&self.ticked))
+        };
+        self.game_timer();
         self.read_programs();
-        self.text(MESSAGE, &match saved { Ok(()) => format!("{} entfernt.", procs::label(&name)), Err(e) => format!("Eigene Einträge nicht gespeichert: {e}") });
+        self.text(MESSAGE, &match saved { Ok(()) => format!("{} entfernt.", procs::label(&name)), Err(e) => format!("Einträge nicht gespeichert: {e}") });
+    }
+
+    fn show_page(&mut self, page: i32) {
+        self.page = page;
+        self.rows.clear();
+        self.send(LEAN_LIST, LVM_DELETEALLITEMS, 0, 0);
+        self.text(PAGE_HINT, match page {
+            PAGE_GAMES => "Läuft eines dieser Spiele, schaltet Kolibri auf Boost und beendet, was im Schlank-Modus angehakt ist. Danach stellt es alles zurück.",
+            _ => "Das startet mit Windows. Ohne Häkchen startet es nicht mehr mit, bleibt aber installiert.",
+        });
+        for id in PAGES { self.check(id, id == page); }
+        self.layout();
+        self.read_programs();
     }
 
     /// Keeps the numbers current, but never moves rows under the mouse.
@@ -420,10 +564,12 @@ impl App {
             self.enable(id, self.can_switch());
         }
         self.show_remove();
+        self.check(BATTERY_AUTO, self.battery_auto);
         self.text(TICKED, &if self.rows.is_empty() && !self.programs.is_empty() { "Kein Treffer".into() } else { format!("{} angehakt", self.ticked.len()) });
         self.each(LEAN_LIST, |h| unsafe { let _ = InvalidateRect(Some(h), None, false); });
         self.text(LEAN_HINT, match self.mode {
             _ if self.lean_busy => "Einen Moment",
+            _ if self.game.is_some() => "Spielmodus ist an",
             Mode::Off if self.ticked.is_empty() => "Zuerst Programme anhaken",
             Mode::Off => "Alles darf laufen",
             Mode::Lean => "Angehaktes ist beendet, darf aber wieder starten",
@@ -436,12 +582,28 @@ impl App {
     }
 
     /// In lean mode the ticks say what was closed, so they stay as they are.
-    fn list_locked(&self) -> bool { self.lean_busy || self.mode == Mode::Lean }
+    fn list_locked(&self) -> bool { self.page == PAGE_LEAN && (self.lean_busy || self.mode == Mode::Lean) }
 
     fn can_switch(&self) -> bool { self.elevated && !self.lean_busy && (self.mode != Mode::Off || !self.ticked.is_empty()) }
 
     fn list_ticked(&mut self, row: i32, on: bool) {
-        let Some(name) = self.rows.get(row as usize).and_then(|r| r.program.as_ref()).map(|g| g.name.clone()) else { return };
+        let Some(name) = self.rows.get(row as usize).and_then(|r| r.id.clone()) else { return };
+        if self.page != PAGE_LEAN {
+            let shown = self.rows[row as usize].cells[0].clone();
+            let error = if self.page == PAGE_GAMES {
+                self.games.list.insert(name, on);
+                self.games.save().err().map(|e| e.to_string())
+            } else {
+                autostart::set(&name, on).err().map(|e| e.message())
+            };
+            self.game_timer();
+            self.read_programs();
+            return self.text(MESSAGE, &match error {
+                Some(e) => format!("{shown} nicht geändert: {e}"),
+                None if self.page == PAGE_GAMES => String::new(),
+                None => format!("{shown} startet {} mit Windows.", if on { "wieder" } else { "nicht mehr" }),
+            });
+        }
         if on { self.ticked.insert(name); } else { self.ticked.remove(&name); }
         self.seen.clear();
         self.show_programs(); // the headings count the ticks
@@ -452,9 +614,13 @@ impl App {
 
     fn switch(&mut self, to: Mode) {
         if !self.can_switch() || (to == self.mode && to != Mode::Ultra) { return self.show_mode(); }
+        self.start_switch(to, self.ticked.clone());
+    }
+
+    fn start_switch(&mut self, to: Mode, ticked: BTreeSet<String>) {
         self.lean_busy = true;
         self.show_mode();
-        let (hwnd, ticked, from) = (self.hwnd.0 as isize, self.ticked.clone(), self.mode);
+        let (hwnd, from) = (self.hwnd.0 as isize, self.mode);
         std::thread::spawn(move || {
             let done = match (from, to) {
                 (_, Mode::Off) => (procs::lean_off(), BTreeSet::new()),
@@ -488,9 +654,19 @@ impl App {
             FAN_MAX => { self.apply("Volle Drehzahl", |g| g.set_fan(Fan::Max)); self.remember_fan(); }
             ADD_EXE | ADD_FOLDER => pick(self.hwnd, id == ADD_FOLDER),
             REMOVE => self.remove_own(),
-            LEAN_OFF => self.switch(Mode::Off),
-            LEAN => self.switch(Mode::Lean),
-            ULTRA => self.switch(Mode::Ultra),
+            LEAN_OFF | LEAN | ULTRA => {
+                // Chosen by hand, so the end of a game leaves it alone.
+                if self.game == Some(true) { self.set_game(Some(false)); }
+                self.switch(match id { LEAN => Mode::Lean, ULTRA => Mode::Ultra, _ => Mode::Off });
+            }
+            PAGE_LEAN | PAGE_GAMES | PAGE_START => self.show_page(id),
+            BATTERY_AUTO => {
+                self.battery_auto = !self.battery_auto;
+                let saved = procs::save("akku.txt", if self.battery_auto { "an" } else { "aus" });
+                if self.on_battery { self.keep_profile(); self.apply_target(); }
+                if let Err(e) = saved { self.text(MESSAGE, &format!("Einstellung nicht gespeichert: {e}")); }
+                self.show_mode();
+            }
             _ => {}
         }
     }
@@ -591,9 +767,10 @@ impl App {
 
         let fan = self.status.map(|s| s.fan);
         let (curve, fixed) = (fan == Some(Fan::Curve), matches!(fan, Some(Fan::Fixed(_))));
-        for (id, on) in [(FAN_SLIDER, fixed), (FAN_CHART, curve), (FAN_RESET, curve)] {
-            self.each(id, |c| unsafe { if (GetWindowLongW(c, GWL_STYLE) as u32 & WS_VISIBLE.0 != 0) != on { let _ = ShowWindow(c, if on { SW_SHOWNA } else { SW_HIDE }); } });
-        }
+        let show = |id, on: bool| if let Ok(c) = unsafe { GetDlgItem(Some(h), id) } {
+            unsafe { if (GetWindowLongW(c, GWL_STYLE) as u32 & WS_VISIBLE.0 != 0) != on { let _ = ShowWindow(c, if on { SW_SHOWNA } else { SW_HIDE }); } }
+        };
+        for (id, on) in [(FAN_SLIDER, fixed), (FAN_CHART, curve), (FAN_RESET, curve)] { show(id, on); }
         self.place(h, HEADING + 1, l, 218, w, 20);
         self.segments(h, SEGMENTS[1], l, 244, w);
         self.place(h, FAN_LABEL, l, 294, w - 130, 20);
@@ -603,24 +780,31 @@ impl App {
         let fan_end = if curve { 488 } else if fixed { 360 } else { 328 };
         self.place(h, CHARGE_LABEL, l, fan_end + 28, 120, 20);
         self.place(h, CHARGE_SLIDER, l + 130, fan_end + 24, w - 130, 28);
-        self.place(h, MESSAGE, 20, fan_end + 76, 380, 42);
+        self.place(h, BATTERY_AUTO, l - 2, fan_end + 58, w, 28);
+        self.place(h, MESSAGE, 20, fan_end + 106, 380, 42);
 
         let (x, right) = (432, width - 36);
-        self.place(h, HEADING + 2, x, 30, 200, 20);
-        self.place(h, TICKED, right - 160, 30, 160, 20);
-        self.segments(h, SEGMENTS[2], x, 56, right - x);
-        self.place(h, LEAN_HINT, x, 102, right - x, 20);
-        self.place(h, SEARCH_LABEL, x + 12, 138, 54, 20);
-        self.place(h, SEARCH, x + 70, 138, right - x - 82, 20);
-        self.place(h, LEAN_LIST, x, 198, right - x, height - 198 - 72);
+        let lean = self.page == PAGE_LEAN;
+        for id in [LEAN_OFF, LEAN, ULTRA, LEAN_HINT, TICKED, SEARCH, SEARCH_LABEL, COL_NAME, COL_COUNT, COL_HANDLES] { show(id, lean); }
+        for id in [ADD_EXE, ADD_FOLDER, REMOVE] { show(id, self.page != PAGE_START); }
+        show(PAGE_HINT, !lean);
+        self.segments(h, &PAGES, x, 30, right - x);
+        self.segments(h, SEGMENTS[2], x, 80, right - x);
+        self.place(h, PAGE_HINT, x, 80, right - x, 62);
+        self.place(h, LEAN_HINT, x, 126, right - x - 130, 20);
+        self.place(h, TICKED, right - 130, 126, 130, 20);
+        self.place(h, SEARCH_LABEL, x + 12, 162, 54, 20);
+        self.place(h, SEARCH, x + 70, 162, right - x - 82, 20);
+        let top = if lean { 222 } else { 146 };
+        self.place(h, LEAN_LIST, x, top, right - x, height - top - if self.page == PAGE_START { 28 } else { 72 });
         for (i, id) in [ADD_EXE, ADD_FOLDER, REMOVE].into_iter().enumerate() {
             let w = (right - x - 16) / 3;
             self.place(h, id, x + (w + 8) * i as i32, height - 62, w, 34);
         }
         let ends = columns(h, right - x);
-        self.place(h, COL_NAME, x + ui::CHECK_WIDTH + 2, 176, 100, 18);
-        self.place(h, COL_COUNT, x + ends[0] - 80, 176, 80, 18);
-        self.place(h, COL_HANDLES, x + ends[1] - 80, 176, 80, 18);
+        self.place(h, COL_NAME, x + ui::CHECK_WIDTH + 2, 200, 100, 18);
+        self.place(h, COL_COUNT, x + ends[0] - 80, 200, 80, 18);
+        self.place(h, COL_HANDLES, x + ends[1] - 80, 200, 80, 18);
         // Narrower than the list, so there is never a horizontal scroll bar.
         for (i, w) in [ends[0] - 80, 80, ends[1] - ends[0]].into_iter().enumerate() {
             let w = ui::px(h, w) as isize;
@@ -629,8 +813,8 @@ impl App {
 
         let s = |v| ui::px(h, v);
         let card = |l, t, r, b| RECT { left: s(l), top: s(t), right: s(r), bottom: s(b) };
-        let cards = vec![card(20, 74, 400, 194), card(20, 206, 400, fan_end), card(20, fan_end + 12, 400, fan_end + 64), card(416, 16, width - 20, height - 16)];
-        let field = card(x, 130, right, 166);
+        let cards = vec![card(20, 74, 400, 194), card(20, 206, 400, fan_end), card(20, fan_end + 12, 400, fan_end + 94), card(416, 16, width - 20, height - 16)];
+        let field = if lean { card(x, 154, right, 190) } else { RECT::default() };
         if cards != self.cards || field != self.field {
             (self.cards, self.field) = (cards, field);
             unsafe { let _ = InvalidateRect(Some(h), None, false); }
@@ -733,6 +917,13 @@ fn run_picker(folder: bool, owner: HWND) -> windows::core::Result<()> {
     }
 }
 
+fn on_battery() -> bool {
+    let mut s = SYSTEM_POWER_STATUS::default();
+    unsafe { GetSystemPowerStatus(&mut s).is_ok() && s.ACLineStatus == 0 }
+}
+
+fn load_battery_auto() -> bool { std::fs::read_to_string(procs::data_file("akku.txt")).map_or(true, |t| t.trim() != "aus") }
+
 fn work_area(m: HMONITOR) -> RECT {
     let mut i = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
     unsafe { let _ = GetMonitorInfoW(m, &mut i); }
@@ -765,26 +956,32 @@ fn draw_button(parent: HWND, d: &NMCUSTOMDRAW) {
         label: &label, checked: unsafe { SendMessageW(h, BM_GETCHECK, None, None).0 == 1 }, disabled: has(CDIS_DISABLED), hot: has(CDIS_HOT),
         focus: has(CDIS_FOCUS) && shows_focus(h),
     };
-    let ends = SEGMENTS.iter().find(|s| s.contains(&id)).map(|s| (s[0] == id, s[s.len() - 1] == id));
+    if id == BATTERY_AUTO { return ui::offscreen(d.hdc, &d.rc, |dc, r| ui::check(dc, r, |v| ui::px(h, v), surface(parent, id), look)); }
+    let ends = SEGMENTS.iter().chain([&&PAGES[..]]).find(|s| s.contains(&id)).map(|s| (s[0] == id, s[s.len() - 1] == id));
     ui::offscreen(d.hdc, &d.rc, |dc, r| ui::button(dc, r, |v| ui::px(h, v), surface(parent, id), look, ends));
 }
 
-fn draw_slider(d: &NMCUSTOMDRAW) {
-    let (c, h) = (ui::colors(), d.hdr.hwndFrom);
-    let mut thumb = RECT::default();
-    unsafe { SendMessageW(h, TBM_GETTHUMBRECT, None, Some(LPARAM(&mut thumb as *mut _ as isize))); }
-    let (x, y) = ((thumb.left + thumb.right) / 2, (thumb.top + thumb.bottom) / 2);
-    let p = ui::Painter::new(d.hdc);
-    if d.dwItemSpec == TBCD_CHANNEL as usize {
-        let half = ui::px(h, 2);
-        let line = RECT { left: d.rc.left, right: d.rc.right, top: y - half, bottom: y + half };
+/// Draws the whole slider at once: the round thumb is bigger than the one Windows knows about.
+fn draw_slider(parent: HWND, d: &NMCUSTOMDRAW) {
+    let h = d.hdr.hwndFrom;
+    let (mut thumb, mut channel, mut all) = (RECT::default(), RECT::default(), RECT::default());
+    unsafe {
+        SendMessageW(h, TBM_GETTHUMBRECT, None, Some(LPARAM(&mut thumb as *mut _ as isize)));
+        SendMessageW(h, TBM_GETCHANNELRECT, None, Some(LPARAM(&mut channel as *mut _ as isize)));
+        let _ = GetClientRect(h, &mut all);
+    }
+    let focus = unsafe { GetFocus() } == h && shows_focus(h);
+    ui::offscreen(d.hdc, &all, |dc, r| {
+        let c = ui::colors();
+        ui::flat(dc, &r, surface(parent, d.hdr.idFrom as i32));
+        let (x, y, half) = ((thumb.left + thumb.right) / 2, (thumb.top + thumb.bottom) / 2, ui::px(h, 2));
+        let p = ui::Painter::new(dc);
+        let line = RECT { left: channel.left, right: channel.right, top: y - half, bottom: y + half };
         p.fill(&line, half, c.control);
         p.fill(&RECT { right: x, ..line }, half, c.accent);
-    } else if d.dwItemSpec == TBCD_THUMB as usize {
-        let focus = unsafe { GetFocus() } == h && shows_focus(h);
         p.dot(POINT { x, y }, ui::px(h, 9), if focus { c.text } else { c.accent });
         p.dot(POINT { x, y }, ui::px(h, 6), c.accent);
-    }
+    });
 }
 
 fn draw_row(d: &NMCUSTOMDRAW) {
@@ -800,13 +997,13 @@ fn draw_row(d: &NMCUSTOMDRAW) {
         app(|a| {
             let Some(line) = a.rows.get(i) else { return };
             let focus = state & 1 != 0 && GetFocus() == h && shows_focus(h);
-            if line.program.is_none() {
+            if line.id.is_none() {
                 let Some(bold) = a.app_fonts.get(1) else { return };
                 let (count, open) = (line.section.to_string(), line.section.open);
-                let section = ui::Section { bold: *bold, title: line.kind.title(), note: line.kind.note(), count: &count, right: ends[1], open, focus };
+                let section = ui::Section { bold: *bold, title: heading(a.page, line.kind).0, note: heading(a.page, line.kind).1, count: &count, right: ends[1], open, focus };
                 return ui::offscreen(d.hdc, &r, |dc, r| ui::section(dc, r, |v| ui::px(h, v), section));
             }
-            let cells = line.cells();
+            let cells = &line.cells;
             let row = ui::Row {
                 cells: [&cells[0], &cells[1], &cells[2]], right: ends, checked: state >> 12 == 2,
                 selected: state & 2 != 0, focus, locked: a.list_locked(),
@@ -842,7 +1039,11 @@ fn common(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 (id, BN_CLICKED) => { app(|a| a.command(id)); }
                 _ => {}
             },
-            WM_HSCROLL => { app(|a| a.slid(GetDlgCtrlID(HWND(lp.0 as _)), low(wp.0) as u32 == TB_ENDTRACK)); }
+            WM_HSCROLL => {
+                // Windows only repaints around its own smaller thumb, which would leave marks behind.
+                let _ = InvalidateRect(Some(HWND(lp.0 as _)), None, false);
+                app(|a| a.slid(GetDlgCtrlID(HWND(lp.0 as _)), low(wp.0) as u32 == TB_ENDTRACK));
+            }
             WM_NOTIFY => {
                 let h = &*(lp.0 as *const NMHDR);
                 let id = h.idFrom as i32;
@@ -851,10 +1052,9 @@ fn common(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                     let part = d.dwDrawStage == CDDS_ITEMPREPAINT;
                     return Some(LRESULT(match id {
                         LEAN_LIST if d.dwDrawStage == CDDS_PREPAINT => CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT,
+                        FAN_SLIDER | CHARGE_SLIDER if d.dwDrawStage == CDDS_PREPAINT => { draw_slider(hwnd, d); CDRF_SKIPDEFAULT }
                         LEAN_LIST if d.dwDrawStage == CDDS_POSTPAINT => { clear_below_rows(d); CDRF_DODEFAULT }
-                        FAN_SLIDER | CHARGE_SLIDER if d.dwDrawStage == CDDS_PREPAINT => CDRF_NOTIFYITEMDRAW,
                         LEAN_LIST if part => { draw_row(d); CDRF_SKIPDEFAULT }
-                        FAN_SLIDER | CHARGE_SLIDER if part => { draw_slider(d); CDRF_SKIPDEFAULT }
                         LEAN_LIST | FAN_SLIDER | CHARGE_SLIDER => CDRF_DODEFAULT,
                         _ if d.dwDrawStage == CDDS_PREPAINT => { draw_button(hwnd, d); CDRF_SKIPDEFAULT }
                         _ => CDRF_DODEFAULT,
@@ -863,7 +1063,7 @@ fn common(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 // Folding rebuilds the list, so it waits until the list is done with this message.
                 let fold = |row: i32, wanted: Option<bool>| {
                     app(|a| {
-                        let heading = a.rows.get(row as usize).filter(|r| r.program.is_none());
+                        let heading = a.rows.get(row as usize).filter(|r| r.id.is_none());
                         if heading.is_some_and(|r| wanted != Some(r.section.open)) { let _ = PostMessageW(Some(a.hwnd), WM_FOLD, WPARAM(row as usize), LPARAM(0)); }
                     });
                 };
@@ -894,7 +1094,7 @@ fn common(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 let (id, hdc, c) = (GetDlgCtrlID(HWND(lp.0 as _)), HDC(wp.0 as _), ui::colors());
                 let back = if msg == WM_CTLCOLOREDIT { c.back } else { surface(hwnd, id) };
                 SetBkColor(hdc, back);
-                SetTextColor(hdc, if [RPM, COUNTS, PROFILE_HINT, LEAN_HINT, TICKED, SEARCH_LABEL, COL_NAME, COL_COUNT, COL_HANDLES].contains(&id) { c.muted } else { c.text });
+                SetTextColor(hdc, if [RPM, COUNTS, PROFILE_HINT, LEAN_HINT, PAGE_HINT, TICKED, SEARCH_LABEL, COL_NAME, COL_COUNT, COL_HANDLES].contains(&id) { c.muted } else { c.text });
                 SetDCBrushColor(hdc, back);
                 return Some(LRESULT(GetStockObject(DC_BRUSH).0 as isize));
             }
@@ -906,6 +1106,7 @@ fn common(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 app(|a| {
                     let p = ui::Painter::new(dc);
                     for card in &a.cards { p.fill(card, ui::px(hwnd, 12), c.card); }
+                    if a.field == RECT::default() { return; }
                     p.fill(&a.field, ui::px(hwnd, 8), c.back);
                     let focus = GetDlgItem(Some(hwnd), SEARCH).is_ok_and(|e| e == GetFocus());
                     p.outline(&a.field, ui::px(hwnd, 8), ui::px(hwnd, if focus { 2 } else { 1 }), if focus { c.accent } else { c.muted });
@@ -935,6 +1136,7 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 }
                 TIMER_BLOCK => { app(|a| a.block()); }
                 TIMER_FAN_GUARD => { app(|a| a.fan_guard()); }
+                TIMER_GAME => { app(|a| a.watch_games()); }
                 TIMER_SETTLE => { let _ = KillTimer(Some(hwnd), TIMER_SETTLE); app(|a| a.restore()); }
                 _ => {}
             },
@@ -955,7 +1157,11 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             },
             WM_SETTINGCHANGE => { ui::reload_colors(); app(|a| a.restyle()); }
             WM_POWERBROADCAST => {
-                if wp.0 as u32 == PBT_APMRESUMEAUTOMATIC { app(|a| a.restore()); }
+                match wp.0 as u32 {
+                    PBT_APMRESUMEAUTOMATIC => { app(|a| a.restore()); }
+                    PBT_APMPOWERSTATUSCHANGE => { app(|a| a.power_changed()); }
+                    _ => {}
+                }
                 return LRESULT(1);
             }
             WM_ENDSESSION if wp.0 != 0 => { app(|a| a.leave_safely()); }
@@ -1024,8 +1230,8 @@ fn child(parent: HWND, class: PCWSTR, text: PCWSTR, style: u32, id: i32) -> wind
     }
 }
 
-fn segment(parent: HWND, which: usize, names: &[PCWSTR]) -> windows::core::Result<()> {
-    for (i, (id, name)) in SEGMENTS[which].iter().zip(names).enumerate() {
+fn segment(parent: HWND, ids: &[i32], names: &[PCWSTR]) -> windows::core::Result<()> {
+    for (i, (id, name)) in ids.iter().zip(names).enumerate() {
         child(parent, WC_BUTTONW, *name, BS_AUTORADIOBUTTON as u32 | BS_PUSHLIKE as u32 | if i == 0 { GROUP | TAB } else { 0 }, *id)?;
     }
     Ok(())
@@ -1038,11 +1244,11 @@ fn fill_tray(h: HWND) -> windows::core::Result<()> {
     child(h, WC_STATICW, w!(""), 0, TEMP)?;
     child(h, WC_STATICW, w!(""), SS_RIGHT, COUNTS)?;
     child(h, WC_STATICW, w!("Leistung"), GROUP, HEADING)?;
-    segment(h, 0, &PROFILES)?;
+    segment(h, SEGMENTS[0], &PROFILES)?;
     child(h, WC_STATICW, w!("Lüfter"), GROUP, HEADING + 1)?;
-    segment(h, 1, &[w!("Auto"), w!("Kurve"), w!("Fest"), w!("Max")])?;
+    segment(h, SEGMENTS[1], &[w!("Auto"), w!("Kurve"), w!("Fest"), w!("Max")])?;
     child(h, WC_STATICW, w!("Schlank-Modus"), GROUP, HEADING + 2)?;
-    segment(h, 2, &MODES)?;
+    segment(h, SEGMENTS[2], &MODES)?;
     child(h, WC_STATICW, w!(""), GROUP, LEAN_HINT)?;
     child(h, WC_BUTTONW, w!("Kolibri öffnen"), TAB | BS_PUSHBUTTON as u32, OPEN)?;
     child(h, WC_STATICW, w!(""), 0, MESSAGE)?;
@@ -1052,20 +1258,22 @@ fn fill_tray(h: HWND) -> windows::core::Result<()> {
 fn fill_window(h: HWND) -> windows::core::Result<()> {
     for id in [TEMP, RPM, COUNTS] { child(h, WC_STATICW, w!(""), 0, id)?; }
     child(h, WC_STATICW, w!("Leistung"), GROUP, HEADING)?;
-    segment(h, 0, &PROFILES)?;
+    segment(h, SEGMENTS[0], &PROFILES)?;
     child(h, WC_STATICW, w!(""), GROUP, PROFILE_HINT)?;
     child(h, WC_STATICW, w!("Lüfter"), GROUP, HEADING + 1)?;
-    segment(h, 1, &[w!("Automatik"), w!("Kurve"), w!("Fest"), w!("Maximum")])?;
+    segment(h, SEGMENTS[1], &[w!("Automatik"), w!("Kurve"), w!("Fest"), w!("Maximum")])?;
     child(h, WC_STATICW, w!(""), GROUP, FAN_LABEL)?;
     child(h, TRACKBAR_CLASSW, w!("Feste Drehzahl"), TAB | TBS_NOTICKS, FAN_SLIDER)?;
     child(h, WC_BUTTONW, w!("Zurücksetzen"), TAB | BS_PUSHBUTTON as u32, FAN_RESET)?;
     child(h, w!("KolibriKurve"), w!("Lüfterkurve"), TAB, FAN_CHART)?;
     child(h, WC_STATICW, w!("Ladelimit"), GROUP, CHARGE_LABEL)?;
     child(h, TRACKBAR_CLASSW, w!("Ladelimit"), TAB | TBS_NOTICKS, CHARGE_SLIDER)?;
+    child(h, WC_BUTTONW, w!("Ohne Netzteil auf Leise schalten"), TAB | BS_AUTOCHECKBOX as u32, BATTERY_AUTO)?;
     child(h, WC_STATICW, w!(""), 0, MESSAGE)?;
-    child(h, WC_STATICW, w!("Schlank-Modus"), GROUP, HEADING + 2)?;
+    segment(h, &PAGES, &[w!("Schlank-Modus"), w!("Spiele"), w!("Autostart")])?;
+    child(h, WC_STATICW, w!(""), GROUP, PAGE_HINT)?;
     child(h, WC_STATICW, w!(""), SS_RIGHT, TICKED)?;
-    segment(h, 2, &MODES)?;
+    segment(h, SEGMENTS[2], &MODES)?;
     child(h, WC_STATICW, w!(""), GROUP, LEAN_HINT)?;
     // The label before a field is its name for screen readers.
     child(h, WC_STATICW, w!("Suchen"), 0, SEARCH_LABEL)?;
@@ -1111,7 +1319,7 @@ fn open_window() {
             let _ = SetWindowPos(h, None, (work.left + work.right - w) / 2, (work.top + work.bottom - height) / 2, w, height, SWP_NOZORDER | SWP_NOACTIVATE);
             a.restyle();
             a.refresh();
-            a.read_programs();
+            a.show_page(PAGE_LEAN);
         });
         SetTimer(Some(tray), TIMER_STATUS, 2000, None);
         let _ = ShowWindow(h, SW_SHOWNORMAL);
@@ -1196,7 +1404,8 @@ fn main() -> windows::core::Result<()> {
 
         APP.with(|a| *a.borrow_mut() = Some(App {
             hwnd, elevated, gb: None, status: None, profile: None, ticked: procs::load_ticked(), programs: vec![], rows: vec![], lean_busy: false,
-            mode: procs::mode(), spared: BTreeSet::new(), seen: BTreeSet::new(), own: kinds::load_own(), folded: BTreeSet::new(), closed_gcc: false, curve: curve::load().0, point: 5, stored: None, fixed: 60,
+            mode: procs::mode(), spared: BTreeSet::new(), seen: BTreeSet::new(), page: PAGE_LEAN, starts: vec![], games: games::Games::load(), game: games::load_active(), game_gone: 0,
+            battery_auto: load_battery_auto(), on_battery: on_battery(), own: kinds::load_own(), folded: BTreeSet::new(), closed_gcc: false, curve: curve::load().0, point: 5, stored: None, fixed: 60,
             cards: vec![], field: RECT::default(), tray_fonts: vec![], app_fonts: vec![], icon: small, ticks: 0,
         }));
         app(|a| {
@@ -1209,6 +1418,7 @@ fn main() -> windows::core::Result<()> {
             a.refresh();
             a.restore();
             if matches!(a.status, Some(Status { fan: Fan::Fixed(_), .. })) { SetTimer(Some(hwnd), TIMER_FAN_GUARD, 3000, None); }
+            a.game_timer();
             // GCC may start after this app at sign-in and set its own values, so look once more.
             if has("--tray") { SetTimer(Some(hwnd), TIMER_SETTLE, 60_000, None); }
             // Closes politely what started before this app did, then the block takes over.

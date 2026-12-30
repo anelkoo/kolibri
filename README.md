@@ -15,6 +15,9 @@ Entwickelt und getestet nur auf einem AORUS 15X ASF mit Windows 11. Andere Model
 | Akku | Ladelimit von 60 bis 100 % |
 | Schlank | Beendet die angehakten Programme und Dienste, sie dürfen aber wieder starten |
 | Ultra | Beendet sie und verhindert jeden neuen Start, bis das Häkchen weg ist |
+| Spiele | Läuft ein Spiel aus deiner Liste, schaltet Kolibri auf Boost und den Schlank-Modus ein. Danach stellt es alles zurück |
+| Netzteil | Ohne Netzteil schaltet Kolibri auf Leise, mit Netzteil zurück auf dein Profil. Abschaltbar |
+| Autostart | Zeigt, was mit Windows startet, und schaltet es ab, genau wie der Task-Manager |
 
 Die Programmliste hat eine Suche (Strg+F) und ist nach Kategorien und von A bis Z sortiert:
 
@@ -34,6 +37,9 @@ Beim Ausschalten startet Kolibri die beendeten Programme wieder, ohne Adminrecht
 - Windows, Treiber, Audio und Defender lassen sich nicht auswählen.
 - Die Kategorie ist eine Einschätzung nach Namen und Art. Unbekannte Programme stehen unter „Mit Vorsicht“, unbekannte Dienste unter „Nicht empfohlen“.
 - Ein eigener Ordner gilt für alles darin, auch für Unterordner. Zu große Ordner wie `C:\` oder `C:\Program Files` nimmt Kolibri nicht an.
+- Spiele fügst du als EXE oder Ordner hinzu, zum Beispiel `steamapps\common`. Starter, Updater und Wallpaper Engine zählen in Ordnern nicht als Spiel. Den Launcher eines laufenden Spiels beendet der Spielmodus nicht.
+- Kolibri schaut alle 2 Sekunden nach Spielen, aber nur, wenn eines in der Liste angehakt ist. Ein Spiel hat Vorrang vor dem Akkubetrieb.
+- Die Autostart-Liste zeigt Registry und Autostart-Ordner. Dienste, geplante Aufgaben und Store-Apps stehen nicht darin.
 - Programme werden erst normal geschlossen. Bleibt ein Fenster offen, etwa wegen ungespeicherter Arbeit, lässt Kolibri das Programm in Ruhe.
 - Die Startsperre im Ultra-Modus prüft jede Sekunde. Ein gesperrtes Programm kann also kurz aufblitzen. Sie wirkt nur, solange Kolibri läuft.
 - Hilfsprozesse eines laufenden Programms, etwa `node` unter einem Editor, startet Kolibri nicht selbst neu. Das macht das jeweilige Programm.
