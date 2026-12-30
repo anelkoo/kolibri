@@ -203,19 +203,30 @@ pub struct Row<'a> { pub cells: [&'a str; 3], pub right: [i32; 2], pub checked: 
 /// Width of the checkbox column, also the area that reacts to a click.
 pub const CHECK_WIDTH: i32 = 30;
 
-/// Heading of a category inside the list.
-pub fn section(dc: HDC, r: RECT, scale: impl Fn(i32) -> i32, bold: HFONT, title: &str, note: &str, selected: bool) {
+pub struct Section<'a> { pub bold: HFONT, pub title: &'a str, pub note: &'a str, pub count: &'a str, pub right: i32, pub open: bool, pub focus: bool }
+
+/// Heading of a category inside the list, with an arrow that shows whether it is open.
+pub fn section(dc: HDC, r: RECT, scale: impl Fn(i32) -> i32, s: Section) {
     let c = colors();
     flat(dc, &r, c.card);
     let mut size = SIZE::default();
-    let wide: Vec<u16> = title.encode_utf16().collect();
+    let wide: Vec<u16> = s.title.encode_utf16().collect();
+    let p = Painter::new(dc);
+    let (x, y, d) = (r.left + scale(CHECK_WIDTH) / 2, (r.top + r.bottom) / 2, scale(4));
+    let at = |dx: i32, dy: i32| POINT { x: x + dx, y: y + dy };
+    let arrow = if s.open { [at(-d, -d / 2), at(0, d / 2), at(d, -d / 2)] } else { [at(-d / 2, -d), at(d / 2, 0), at(-d / 2, d)] };
+    p.lines(&arrow, scale(2), c.muted, false);
+    if s.focus { p.outline(&RECT { top: r.top + scale(1), bottom: r.bottom - scale(1), right: s.right + scale(8), ..r }, scale(6), scale(2), c.accent); }
+    drop(p);
+    let left = r.left + scale(CHECK_WIDTH + 2);
     unsafe {
-        let normal = SelectObject(dc, bold.into());
+        let normal = SelectObject(dc, s.bold.into());
         let _ = GetTextExtentPoint32W(dc, &wide, &mut size);
-        text(dc, title, RECT { left: r.left + scale(7), ..r }, if selected { c.accent } else { c.text }, DT_LEFT);
+        text(dc, s.title, RECT { left, ..r }, c.text, DT_LEFT);
         SelectObject(dc, normal);
     }
-    text(dc, note, RECT { left: r.left + scale(7 + 12) + size.cx, ..r }, c.muted, DT_LEFT);
+    text(dc, s.count, RECT { left, right: s.right, ..r }, c.muted, DT_RIGHT);
+    text(dc, s.note, RECT { left: left + scale(12) + size.cx, right: s.right - scale(140), ..r }, c.muted, DT_LEFT);
 }
 
 pub fn row(dc: HDC, r: RECT, scale: impl Fn(i32) -> i32, row: Row) {

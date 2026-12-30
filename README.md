@@ -25,6 +25,8 @@ Die Programmliste hat eine Suche (Strg+F) und ist nach Kategorien und von A bis 
 | Mit Vorsicht | normale Programme, vorher Arbeit speichern |
 | Nicht empfohlen | Dienste, Sicherheit, VPN und Ähnliches, kann Funktionen stören |
 
+Ein Klick auf eine Kategorie klappt sie zu oder auf, mit der Tastatur geht es mit den Pfeilen links und rechts oder der Leertaste. Eine Suche zeigt auch Treffer in zugeklappten Kategorien.
+
 Beim Ausschalten startet Kolibri die beendeten Programme wieder, ohne Adminrechte.
 
 ## Gut zu wissen

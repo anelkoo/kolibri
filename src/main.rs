@@ -28,6 +28,7 @@ use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_LEAN_DONE: u32 = WM_APP + 2;
 const WM_PICKED: u32 = WM_APP + 3;
+const WM_FOLD: u32 = WM_APP + 4;
 const TIMER_STATUS: usize = 1;
 const TIMER_FAN_GUARD: usize = 2;
 const TIMER_BLOCK: usize = 3;
@@ -55,16 +56,25 @@ const APP_MIN: (i32, i32) = (840, 624);
 const APP_STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_OVERLAPPEDWINDOW.0 | WS_CLIPCHILDREN.0);
 
 /// A line of the list: the heading of a category, or a program.
-struct Row { kind: Kind, program: Option<Group> }
+struct Row { kind: Kind, program: Option<Group>, section: Section }
+
+/// For headings: how many programs the category has, how many are ticked, and whether it is open.
+#[derive(Clone, Copy, PartialEq, Default)]
+struct Section { count: usize, ticked: usize, open: bool }
 
 impl Row {
     fn key(&self) -> (Kind, Option<&str>) { (self.kind, self.program.as_ref().map(|g| g.name.as_str())) }
     fn cells(&self) -> [String; 3] {
         match &self.program {
             Some(g) => [procs::label(&g.name).into(), g.count.to_string(), procs::thousands(g.handles)],
-            None => [self.kind.title().into(), String::new(), String::new()],
+            // Only for screen readers, the heading is drawn from its parts.
+            None => [format!("{}, {}, {}", self.kind.title(), if self.section.open { "aufgeklappt" } else { "zugeklappt" }, self.section), String::new(), String::new()],
         }
     }
+}
+
+impl std::fmt::Display for Section {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { write!(f, "{} von {} angehakt", self.ticked, self.count) }
 }
 
 struct App {
@@ -80,6 +90,8 @@ struct App {
     rows: Vec<Row>,
     /// Programs and folders the user added.
     own: BTreeSet<String>,
+    /// Categories the user has closed. A search shows all of them open.
+    folded: BTreeSet<Kind>,
     lean_busy: bool,
     mode: Mode,
     spared: BTreeSet<u32>,
@@ -297,9 +309,14 @@ impl App {
         let mut buf = [0u16; 128];
         let n = unsafe { GetDlgItem(Some(window()), SEARCH).map_or(0, |h| GetWindowTextW(h, &mut buf)) } as usize;
         let mut rows: Vec<Row> = vec![];
-        for g in procs::filter(&self.programs, &String::from_utf16_lossy(&buf[..n])) {
-            if rows.last().is_none_or(|r| r.kind != g.kind) { rows.push(Row { kind: g.kind, program: None }); }
-            rows.push(Row { kind: g.kind, program: Some(g) });
+        let query = String::from_utf16_lossy(&buf[..n]);
+        let found = procs::filter(&self.programs, &query);
+        for part in found.chunk_by(|a, b| a.kind == b.kind) {
+            let kind = part[0].kind;
+            let open = !self.folded.contains(&kind) || !query.trim().is_empty();
+            let section = Section { count: part.len(), ticked: part.iter().filter(|g| self.ticked.contains(&g.name)).count(), open };
+            rows.push(Row { kind, program: None, section });
+            if open { rows.extend(part.iter().map(|g| Row { kind, program: Some(g.clone()), section: Section::default() })); }
         }
         let same = rows.iter().map(Row::key).eq(self.rows.iter().map(Row::key)) && self.send(LEAN_LIST, LVM_GETITEMCOUNT, 0, 0) == rows.len() as isize;
         let set = |i: usize, col: usize, s: &str, msg: u32| {
@@ -309,8 +326,8 @@ impl App {
         };
         if same {
             for (i, (new, old)) in rows.iter().zip(&self.rows).enumerate() {
-                if new.program == old.program { continue; }
-                for (col, s) in new.cells().iter().enumerate().skip(1) { set(i, col, s, LVM_SETITEMW); }
+                if new.program == old.program && new.section == old.section { continue; }
+                for (col, s) in new.cells().iter().enumerate() { set(i, col, s, LVM_SETITEMW); }
             }
         } else {
             let top = self.rows.get(self.send(LEAN_LIST, LVM_GETTOPINDEX, 0, 0) as usize).map(|r| (r.kind, r.program.as_ref().map(|g| g.name.clone())));
@@ -335,6 +352,19 @@ impl App {
         self.show_mode();
     }
 
+    /// Opens or closes a category and stays on its heading.
+    fn fold(&mut self, row: usize) {
+        let Some(kind) = self.rows.get(row).filter(|r| r.program.is_none()).map(|r| r.kind) else { return };
+        if self.send(SEARCH, WM_GETTEXTLENGTH, 0, 0) > 0 { return; }
+        if !self.folded.remove(&kind) { self.folded.insert(kind); }
+        self.show_programs();
+        let Some(i) = self.rows.iter().position(|r| r.kind == kind) else { return };
+        let bits = LIST_VIEW_ITEM_STATE_FLAGS(LVIS_FOCUSED.0 | LVIS_SELECTED.0);
+        let item = LVITEMW { stateMask: bits, state: bits, ..Default::default() };
+        self.send(LEAN_LIST, LVM_SETITEMSTATE, i, &item as *const _ as isize);
+        self.send(LEAN_LIST, LVM_ENSUREVISIBLE, i, 0);
+    }
+
     /// The own entry that is selected in the list.
     fn selected_own(&self) -> Option<String> {
         let i = self.send(LEAN_LIST, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize);
@@ -348,6 +378,7 @@ impl App {
             Err(why) => why.to_string(),
             Ok(entry) => {
                 self.own.insert(entry.clone());
+                self.folded.remove(&Kind::Own);
                 match kinds::save_own(&self.own) {
                     Ok(()) => format!("{} hinzugefügt. Zum Beenden anhaken.", procs::label(&entry)),
                     Err(e) => format!("Eigene Einträge nicht gespeichert: {e}"),
@@ -413,6 +444,7 @@ impl App {
         let Some(name) = self.rows.get(row as usize).and_then(|r| r.program.as_ref()).map(|g| g.name.clone()) else { return };
         if on { self.ticked.insert(name); } else { self.ticked.remove(&name); }
         self.seen.clear();
+        self.show_programs(); // the headings count the ticks
         if let Err(e) = procs::save_ticked(&self.ticked) { self.text(MESSAGE, &format!("Auswahl nicht gespeichert: {e}")); }
         // With the block on, a new tick closes the program politely first; removing one frees it at once.
         if on && self.mode == Mode::Ultra { self.switch(Mode::Ultra); } else { self.show_mode(); }
@@ -770,7 +802,9 @@ fn draw_row(d: &NMCUSTOMDRAW) {
             let focus = state & 1 != 0 && GetFocus() == h && shows_focus(h);
             if line.program.is_none() {
                 let Some(bold) = a.app_fonts.get(1) else { return };
-                return ui::offscreen(d.hdc, &r, |dc, r| ui::section(dc, r, |v| ui::px(h, v), *bold, line.kind.title(), line.kind.note(), focus));
+                let (count, open) = (line.section.to_string(), line.section.open);
+                let section = ui::Section { bold: *bold, title: line.kind.title(), note: line.kind.note(), count: &count, right: ends[1], open, focus };
+                return ui::offscreen(d.hdc, &r, |dc, r| ui::section(dc, r, |v| ui::px(h, v), section));
             }
             let cells = line.cells();
             let row = ui::Row {
@@ -825,6 +859,23 @@ fn common(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                         _ if d.dwDrawStage == CDDS_PREPAINT => { draw_button(hwnd, d); CDRF_SKIPDEFAULT }
                         _ => CDRF_DODEFAULT,
                     } as isize));
+                }
+                // Folding rebuilds the list, so it waits until the list is done with this message.
+                let fold = |row: i32, wanted: Option<bool>| {
+                    app(|a| {
+                        let heading = a.rows.get(row as usize).filter(|r| r.program.is_none());
+                        if heading.is_some_and(|r| wanted != Some(r.section.open)) { let _ = PostMessageW(Some(a.hwnd), WM_FOLD, WPARAM(row as usize), LPARAM(0)); }
+                    });
+                };
+                if id == LEAN_LIST && (h.code == NM_CLICK || h.code == NM_DBLCLK) { fold((*(lp.0 as *const NMITEMACTIVATE)).iItem, None); }
+                if id == LEAN_LIST && h.code == LVN_KEYDOWN {
+                    let row = SendMessageW(h.hwndFrom, LVM_GETNEXTITEM, Some(WPARAM(usize::MAX)), Some(LPARAM(LVNI_FOCUSED as isize))).0 as i32;
+                    match VIRTUAL_KEY((*(lp.0 as *const NMLVKEYDOWN)).wVKey) {
+                        VK_SPACE => fold(row, None),
+                        VK_RIGHT => fold(row, Some(true)),
+                        VK_LEFT => fold(row, Some(false)),
+                        _ => {}
+                    }
                 }
                 if id == LEAN_LIST && (h.code == LVN_ITEMCHANGING || h.code == LVN_ITEMCHANGED) {
                     let n = &*(lp.0 as *const NMLISTVIEW);
@@ -891,6 +942,7 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 let (text, spared) = *Box::from_raw(lp.0 as *mut (String, BTreeSet<u32>));
                 app(|a| { a.lean_busy = false; a.mode = procs::mode(); a.spared = spared; a.read_programs(); a.show_mode(); a.refresh(); a.text(MESSAGE, &text); });
             }
+            WM_FOLD => { app(|a| a.fold(wp.0)); }
             WM_PICKED => {
                 let path = *Box::from_raw(lp.0 as *mut String);
                 app(|a| a.add_own(&path, wp.0 != 0));
@@ -1132,7 +1184,7 @@ fn main() -> windows::core::Result<()> {
 
         APP.with(|a| *a.borrow_mut() = Some(App {
             hwnd, elevated, gb: None, status: None, profile: None, ticked: procs::load_ticked(), programs: vec![], rows: vec![], lean_busy: false,
-            mode: procs::mode(), spared: BTreeSet::new(), seen: BTreeSet::new(), own: kinds::load_own(), closed_gcc: false, curve: curve::load().0, point: 5, stored: None, fixed: 60,
+            mode: procs::mode(), spared: BTreeSet::new(), seen: BTreeSet::new(), own: kinds::load_own(), folded: BTreeSet::new(), closed_gcc: false, curve: curve::load().0, point: 5, stored: None, fixed: 60,
             cards: vec![], field: RECT::default(), tray_fonts: vec![], app_fonts: vec![], icon: small, ticks: 0,
         }));
         app(|a| {
