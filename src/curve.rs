@@ -1,5 +1,5 @@
 //! The user's own fan curve: rules, file format and the chart it is edited in.
-use crate::procs;
+use crate::{procs, ui};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -58,8 +58,7 @@ pub fn register(instance: HINSTANCE) -> Result<()> {
 struct Plot { left: i32, top: i32, width: i32, height: i32 }
 
 impl Plot {
-    fn of(r: &RECT, dpi: i32) -> Self {
-        let s = |v: i32| v * dpi / 96;
+    fn of(r: &RECT, s: impl Fn(i32) -> i32) -> Self {
         Self { left: s(44), top: s(10), width: r.right - s(44 + 12), height: r.bottom - s(10 + 24) }
     }
     fn x(&self, i: usize) -> i32 { self.left + self.width * i as i32 / (POINTS as i32 - 1) }
@@ -69,13 +68,20 @@ impl Plot {
         ((x - self.left + step / 2).max(0) / step.max(1)).min(POINTS as i32 - 1) as usize
     }
     fn percent_at(&self, y: i32) -> i32 { 100 - (y - self.top) * 100 / self.height.max(1) }
+    /// Where a measured temperature lies between the points.
+    fn x_of_temp(&self, t: u16) -> i32 {
+        let t = (t as i32).min(TEMPS[POINTS - 1] as i32);
+        let i = TEMPS.iter().rposition(|p| *p as i32 <= t).unwrap_or(0).min(POINTS - 2);
+        let (a, b) = (TEMPS[i] as i32, TEMPS[i + 1] as i32);
+        self.x(i) + (self.x(i + 1) - self.x(i)) * (t - a) / (b - a)
+    }
 }
 
 fn plot(hwnd: HWND) -> Plot {
     unsafe {
         let mut r = RECT::default();
         let _ = GetClientRect(hwnd, &mut r);
-        Plot::of(&r, windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) as i32)
+        Plot::of(&r, |v| ui::px(hwnd, v))
     }
 }
 
@@ -85,7 +91,7 @@ unsafe extern "system" fn chart_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
         match msg {
             WM_GETDLGCODE => return LRESULT(DLGC_WANTARROWS as isize),
             WM_ERASEBKGND => return LRESULT(1),
-            WM_PAINT => paint(hwnd),
+            WM_PAINT => ui::paint(hwnd, |dc, r| { crate::app(|a| draw(hwnd, dc, r, a)); }),
             WM_SETFOCUS | WM_KILLFOCUS => { let _ = InvalidateRect(Some(hwnd), None, false); }
             WM_LBUTTONDOWN => {
                 let _ = SetFocus(Some(hwnd));
@@ -123,70 +129,37 @@ unsafe extern "system" fn chart_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
     }
 }
 
-fn paint(hwnd: HWND) {
-    unsafe {
-        let mut ps = PAINTSTRUCT::default();
-        let screen = BeginPaint(hwnd, &mut ps);
-        let mut r = RECT::default();
-        let _ = GetClientRect(hwnd, &mut r);
-        // Drawn off screen first, otherwise it flickers while dragging.
-        let dc = CreateCompatibleDC(Some(screen));
-        let bitmap = CreateCompatibleBitmap(screen, r.right, r.bottom);
-        let old_bitmap = SelectObject(dc, bitmap.into());
-        crate::app(|a| draw(dc, &r, &plot(hwnd), a, GetFocus() == hwnd));
-        let _ = BitBlt(screen, 0, 0, r.right, r.bottom, Some(dc), 0, 0, SRCCOPY);
-        SelectObject(dc, old_bitmap);
-        let _ = DeleteObject(bitmap.into());
-        let _ = DeleteDC(dc);
-        let _ = EndPaint(hwnd, &ps);
+fn draw(hwnd: HWND, dc: HDC, r: RECT, a: &crate::App) {
+    let (c, p, s) = (ui::colors(), plot(hwnd), |v: i32| ui::px(hwnd, v));
+    ui::flat(dc, &r, c.card);
+    let g = ui::Painter::new(dc);
+    let (right, bottom) = (p.left + p.width, p.top + p.height);
+    for percent in [0u8, 50, 100] {
+        let y = p.y(percent);
+        g.lines(&[POINT { x: p.left, y }, POINT { x: right, y }], s(1).max(1), c.control, false);
     }
-}
-
-unsafe fn draw(dc: HDC, r: &RECT, p: &Plot, a: &crate::App, focused: bool) {
-    unsafe {
-        let c = a.colors;
-        let s = |v: i32| v * windows::Win32::UI::HiDpi::GetDpiForWindow(a.hwnd) as i32 / 96;
-        let old_font = SelectObject(dc, a.fonts[3].into());
-        let (old_pen, old_brush) = (SelectObject(dc, GetStockObject(DC_PEN)), SelectObject(dc, GetStockObject(DC_BRUSH)));
-        SetDCBrushColor(dc, c.back);
-        FillRect(dc, r, HBRUSH(GetStockObject(DC_BRUSH).0));
-        SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, c.muted);
-        SetDCPenColor(dc, c.control);
-        for percent in [0u8, 50, 100] {
-            let y = p.y(percent);
-            let _ = MoveToEx(dc, p.left, y, None);
-            let _ = LineTo(dc, p.left + p.width, y);
-            let mut t: Vec<u16> = format!("{percent} %").encode_utf16().collect();
-            DrawTextW(dc, &mut t, &mut RECT { left: 0, top: y - s(9), right: p.left - s(8), bottom: y + s(9) }, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-        }
-        for i in [1, 5, 9, 13] {
-            let mut t: Vec<u16> = format!("{} °C", TEMPS[i]).encode_utf16().collect();
-            let top = p.top + p.height + s(4);
-            DrawTextW(dc, &mut t, &mut RECT { left: p.x(i) - s(30), top, right: p.x(i) + s(30), bottom: top + s(18) }, DT_CENTER | DT_SINGLELINE);
-        }
-        let line: Vec<POINT> = (0..POINTS).map(|i| POINT { x: p.x(i), y: p.y(a.curve[i]) }).collect();
-        let pen = CreatePen(PS_SOLID, s(2), c.accent);
-        SelectObject(dc, pen.into());
-        let _ = Polyline(dc, &line);
-        for (i, q) in line.iter().enumerate() {
-            let selected = i == a.point;
-            // The selected point is bigger and hollow, so it does not depend on colour.
-            SetDCBrushColor(dc, if selected { c.back } else { c.accent });
-            let d = s(if selected { 6 } else { 3 });
-            let _ = Ellipse(dc, q.x - d, q.y - d, q.x + d + 1, q.y + d + 1);
-        }
-        if focused {
-            SelectObject(dc, GetStockObject(DC_PEN));
-            SetDCPenColor(dc, c.text);
-            SelectObject(dc, GetStockObject(NULL_BRUSH));
-            let _ = Rectangle(dc, 0, 0, r.right, r.bottom);
-        }
-        SelectObject(dc, old_pen);
-        SelectObject(dc, old_brush);
-        SelectObject(dc, old_font);
-        let _ = DeleteObject(pen.into());
+    // The temperature right now, so it is visible which part of the curve is in use.
+    if let Some(status) = a.status {
+        let x = p.x_of_temp(status.cpu_temp);
+        g.lines(&[POINT { x, y: p.top }, POINT { x, y: bottom }], s(1).max(1), c.text, true);
     }
+    let line: Vec<POINT> = (0..POINTS).map(|i| POINT { x: p.x(i), y: p.y(a.curve[i]) }).collect();
+    g.lines(&line, s(2), c.accent, false);
+    for (i, q) in line.iter().enumerate() {
+        // The selected point is bigger and hollow, so it does not depend on colour.
+        if i == a.point { g.dot(*q, s(7), c.text); g.dot(*q, s(5), c.card); } else { g.dot(*q, s(3), c.accent); }
+    }
+    if unsafe { GetFocus() } == hwnd && crate::shows_focus(hwnd) { g.outline(&r, s(6), s(2), c.text); }
+    drop(g);
+    let old = a.small_font().map(|f| unsafe { SelectObject(dc, f.into()) });
+    for percent in [0u8, 50, 100] {
+        let y = p.y(percent);
+        ui::text(dc, &format!("{percent} %"), RECT { left: 0, top: y - s(9), right: p.left - s(8), bottom: y + s(9) }, c.muted, DT_RIGHT);
+    }
+    for i in [1, 5, 9, 13] {
+        ui::text(dc, &format!("{} °C", TEMPS[i]), RECT { left: p.x(i) - s(30), top: bottom + s(4), right: p.x(i) + s(30), bottom: bottom + s(22) }, c.muted, DT_CENTER);
+    }
+    if let Some(f) = old { unsafe { SelectObject(dc, f); } }
 }
 
 #[cfg(test)]
@@ -229,5 +202,7 @@ mod tests {
         for i in 0..POINTS { assert_eq!(p.point_at(p.x(i)), i); assert_eq!(p.point_at(p.x(i) + 8), i); }
         assert_eq!((p.point_at(-50), p.point_at(9999)), (0, POINTS - 1));
         assert_eq!((p.percent_at(p.y(100)), p.percent_at(p.y(35))), (100, 35));
+        assert_eq!([p.x_of_temp(0), p.x_of_temp(62), p.x_of_temp(89), p.x_of_temp(200)], [p.x(0), p.x(5), p.x(14), p.x(14)]);
+        assert!(p.x_of_temp(63) > p.x(5) && p.x_of_temp(63) < p.x(6));
     }
 }

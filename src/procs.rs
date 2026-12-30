@@ -1,4 +1,5 @@
 //! Process list and lean mode: closes only what the user ticked and can start it again.
+use crate::kinds::{Kind, classify, covers, is_folder};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::c_void;
 use std::path::PathBuf;
@@ -16,7 +17,7 @@ use windows::core::{BOOL, HSTRING, PCWSTR, PWSTR, Result, w};
 pub struct Proc { pub pid: u32, pub parent: u32, pub name: String, pub path: String, pub handles: u32, pub service: Option<String> }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct Group { pub name: String, pub count: usize, pub handles: u32 }
+pub struct Group { pub name: String, pub kind: Kind, pub count: usize, pub handles: u32 }
 
 struct Owned(HANDLE);
 impl Drop for Owned { fn drop(&mut self) { unsafe { let _ = CloseHandle(self.0); } } }
@@ -97,23 +98,41 @@ pub fn list() -> Vec<Proc> {
     all
 }
 
-/// One row per program, biggest handle users first. Ticked programs stay listed when they are not running.
-pub fn groups(procs: &[Proc], ticked: &BTreeSet<String>) -> Vec<Group> {
+/// Name as shown: without the extension, folders without the last backslash.
+pub fn label(name: &str) -> &str {
+    if let Some(folder) = name.strip_suffix('\\') { return folder; }
+    let cut = name.len().saturating_sub(4);
+    if name.get(cut..).is_some_and(|e| e.eq_ignore_ascii_case(".exe")) { &name[..cut] } else { name }
+}
+
+/// The programs whose shown name contains the text, upper and lower case being equal.
+pub fn filter(groups: &[Group], query: &str) -> Vec<Group> {
+    let q = query.trim().to_lowercase();
+    groups.iter().filter(|g| label(&g.name).to_lowercase().contains(&q)).cloned().collect()
+}
+
+/// One row per program: by category, then from A to Z. Ticked programs stay listed when they are not
+/// running. What an own entry covers is only counted there.
+pub fn groups(procs: &[Proc], ticked: &BTreeSet<String>, own: &BTreeSet<String>) -> Vec<Group> {
     let mut m: BTreeMap<&str, Group> = BTreeMap::new();
-    for t in ticked { m.insert(t, Group { name: t.clone(), count: 0, handles: 0 }); }
+    let new = |name: &str, kind| Group { name: name.into(), kind, count: 0, handles: 0 };
+    for o in own { m.insert(o, new(o, Kind::Own)); }
+    for t in ticked { m.entry(t).or_insert_with(|| new(t, classify(t, false))); }
     for p in procs.iter().filter(|p| !is_protected(&p.path)) {
-        let g = m.entry(&p.name).or_insert_with(|| Group { name: p.name.clone(), count: 0, handles: 0 });
+        let entry = own.iter().filter(|o| covers(o, p)).min_by_key(|o| is_folder(o));
+        let g = m.entry(entry.map_or(p.name.as_str(), |o| o)).or_insert_with(|| new(&p.name, Kind::Safe));
+        if g.kind != Kind::Own { g.kind = classify(&p.name, p.service.is_some()); }
         g.count += 1;
         g.handles += p.handles;
     }
     let mut v: Vec<_> = m.into_values().collect();
-    v.sort_by(|a, b| b.handles.cmp(&a.handles).then_with(|| a.name.cmp(&b.name)));
+    v.sort_by_cached_key(|g| (g.kind, label(&g.name).to_lowercase(), g.name.clone()));
     v
 }
 
 /// The ticked processes, and which of them have to be started again (not the children they spawn themselves).
 pub fn select<'a>(procs: &'a [Proc], ticked: &BTreeSet<String>) -> (Vec<&'a Proc>, Vec<&'a Proc>) {
-    let hit: Vec<_> = procs.iter().filter(|p| ticked.contains(&p.name) && !is_protected(&p.path)).collect();
+    let hit: Vec<_> = procs.iter().filter(|p| ticked.iter().any(|t| covers(t, p)) && !is_protected(&p.path)).collect();
     let roots = hit.iter().copied().filter(|p| p.service.is_none() && !started_by_app(procs, p)).collect();
     (hit, roots)
 }
@@ -138,6 +157,14 @@ unsafe extern "system" {
     fn NtQueryInformationProcess(h: HANDLE, class: i32, info: *mut c_void, len: u32, ret: *mut u32) -> i32;
 }
 
+/// Some programs are started with arguments only, so the program itself is put in front.
+fn startable(line: &str, path: &str) -> String {
+    let line = line.trim();
+    let first = line.strip_prefix('"').map_or_else(|| line.to_lowercase(), |l| l.split('"').next().unwrap_or("").to_lowercase());
+    let file = path.rsplit('\\').next().unwrap_or(path).to_lowercase();
+    if first.contains(label(&file)) { line.into() } else { format!("\"{path}\" {line}").trim_end().into() }
+}
+
 fn command_line(p: &Proc) -> String {
     const PROCESS_COMMAND_LINE_INFORMATION: i32 = 60;
     unsafe {
@@ -148,7 +175,7 @@ fn command_line(p: &Proc) -> String {
             if NtQueryInformationProcess(h.0, PROCESS_COMMAND_LINE_INFORMATION, buf.as_mut_ptr() as _, (buf.len() * 8) as u32, &mut n) >= 0 {
                 let s = &*(buf.as_ptr() as *const UNICODE_STRING);
                 let text = String::from_utf16_lossy(std::slice::from_raw_parts(s.Buffer.0, s.Length as usize / 2));
-                if !text.trim().is_empty() { return text.replace(['\r', '\n'], " "); }
+                return startable(&text.replace(['\r', '\n'], " "), &p.path);
             }
         }
     }
@@ -269,14 +296,19 @@ pub fn close_ticked(ticked: &BTreeSet<String>, ultra: bool) -> (String, BTreeSet
 /// Start block: ends ticked programs that appeared since the last look. `spared` are the ones
 /// the user still has to close, they may hold unsaved work.
 /// shortcut: a program runs up to a second before it is ended, use a driver if that ever matters.
-pub fn enforce(ticked: &BTreeSet<String>, spared: &mut BTreeSet<u32>) -> BTreeSet<String> {
+/// `seen` are processes already found not to be in a ticked folder.
+pub fn enforce(ticked: &BTreeSet<String>, spared: &mut BTreeSet<u32>, seen: &mut BTreeSet<u32>) -> BTreeSet<String> {
     let mut ended = BTreeSet::new();
-    let hit: Vec<_> = names().into_iter().filter(|(_, n)| ticked.contains(n)).collect();
-    spared.retain(|pid| hit.iter().any(|(p, _)| p == pid));
-    if hit.iter().all(|(p, _)| spared.contains(p)) { return ended; }
+    let now: BTreeMap<u32, String> = names().into_iter().collect();
+    for known in [&mut *spared, &mut *seen] { known.retain(|pid| now.contains_key(pid)); }
+    let folders = ticked.iter().any(|t| is_folder(t));
+    let suspect = |(pid, name): (&u32, &String)| !spared.contains(pid) && (folders && !seen.contains(pid) || ticked.contains(name));
+    if !now.iter().any(suspect) { return ended; }
     // Only now the slower look at paths and services, so an idle check stays cheap.
     let procs = list();
-    for p in select(&procs, ticked).0.into_iter().filter(|p| !spared.contains(&p.pid)) {
+    let hit = select(&procs, ticked).0;
+    seen.extend(procs.iter().map(|p| p.pid).filter(|pid| !hit.iter().any(|h| h.pid == *pid)));
+    for p in hit.into_iter().filter(|p| !spared.contains(&p.pid)) {
         let ok = match &p.service { Some(s) => stop_service(s).is_ok(), None => terminate(p) };
         if ok { ended.insert(p.name.clone()); }
     }
@@ -427,8 +459,34 @@ mod tests {
 
     #[test]
     fn ticked_programs_stay_listed_when_closed() {
-        let g = groups(&[], &["Weg.exe".to_string()].into());
-        assert_eq!(g, [Group { name: "Weg.exe".into(), count: 0, handles: 0 }]);
+        let g = groups(&[], &["Weg.exe".to_string()].into(), &BTreeSet::new());
+        assert_eq!(g, [Group { name: "Weg.exe".into(), kind: Kind::Careful, count: 0, handles: 0 }]);
+    }
+
+    #[test]
+    fn programs_are_sorted_and_found_by_name() {
+        let all: Vec<_> = ["node.exe", "Discord.exe", "WINWORD.EXE", "claude.exe", "Docker Desktop.exe"].iter().enumerate()
+            .map(|(i, n)| p(i as u32 + 10, 0, n, &format!(r"C:\x\{n}"), None)).collect();
+        let g = groups(&all, &BTreeSet::new(), &BTreeSet::new());
+        let names = |g: &[Group]| g.iter().map(|g| label(&g.name).to_string()).collect::<Vec<_>>();
+        assert_eq!(names(&g), ["Discord", "claude", "node", "WINWORD", "Docker Desktop"]);
+        assert_eq!(names(&filter(&g, " DO")), ["Docker Desktop"]);
+        assert_eq!(names(&filter(&g, "d")), ["Discord", "claude", "node", "WINWORD", "Docker Desktop"]);
+        // An own folder takes over what lies in it, an own program goes before a folder.
+        let own: BTreeSet<_> = [r"C:\x\".to_string(), "node.exe".to_string()].into();
+        let o = groups(&all, &BTreeSet::new(), &own);
+        assert_eq!(o.iter().map(|g| (g.name.as_str(), g.kind, g.count)).collect::<Vec<_>>(), [(r"C:\x\", Kind::Own, 4), ("node.exe", Kind::Own, 1)]);
+        assert_eq!(names(&filter(&g, "cord")), ["Discord"]);
+        assert!(filter(&g, "exe").is_empty());
+        assert_eq!(filter(&g, "").len(), 5);
+    }
+
+    #[test]
+    fn command_lines_without_the_program_get_it() {
+        let path = r"C:\a b\TabTip.exe";
+        assert_eq!(startable("/QuitInfo:1;2;  ", path), r#""C:\a b\TabTip.exe" /QuitInfo:1;2;"#);
+        assert_eq!(startable("", path), r#""C:\a b\TabTip.exe""#);
+        for ok in [r#""C:\a b\TabTip.exe" -x"#, "tabtip -x", r"C:\a b\TabTip.exe -x"] { assert_eq!(startable(ok, path), ok); }
     }
 
     #[test]
@@ -450,11 +508,24 @@ mod tests {
         let ticked: BTreeSet<_> = [exe.file_name().unwrap().to_string_lossy().into_owned()].into();
         let mut child = std::process::Command::new(&exe).args(["-n", "20", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
         let mut spared: BTreeSet<_> = [child.id()].into();
-        assert!(enforce(&ticked, &mut spared).is_empty());
+        assert!(enforce(&ticked, &mut spared, &mut BTreeSet::new()).is_empty());
         assert!(child.try_wait().unwrap().is_none());
-        assert_eq!(enforce(&ticked, &mut BTreeSet::new()), ticked);
+        assert_eq!(enforce(&ticked, &mut BTreeSet::new(), &mut BTreeSet::new()), ticked);
         child.wait().unwrap();
-        assert!(enforce(&ticked, &mut spared).is_empty() && spared.is_empty());
+        assert!(enforce(&ticked, &mut spared, &mut BTreeSet::new()).is_empty() && spared.is_empty());
+        // The same with a folder: the first look remembers all others, a new start is still found.
+        let dir = std::env::temp_dir().join(format!("kolibriordner{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let inside = dir.join("innen.exe");
+        std::fs::copy(&exe, &inside).unwrap();
+        let folder: BTreeSet<_> = [format!("{}\\", dir.display())].into();
+        let mut seen = BTreeSet::new();
+        assert!(enforce(&folder, &mut spared, &mut seen).is_empty() && seen.contains(&std::process::id()));
+        let mut child = std::process::Command::new(&inside).args(["-n", "20", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        assert_eq!(enforce(&folder, &mut spared, &mut seen), ["innen.exe".to_string()].into());
+        child.wait().unwrap();
+        std::fs::remove_file(inside).unwrap();
+        std::fs::remove_dir(dir).unwrap();
         std::fs::remove_file(exe).unwrap();
     }
 
@@ -493,10 +564,10 @@ mod tests {
         // Blocked while ticked, allowed again without the tick.
         let start = || std::process::Command::new(&exe).args(["-n", "20", "127.0.0.1"]).spawn().unwrap();
         let mut blocked = start();
-        assert!(enforce(&ticked, &mut spared).contains("kolibritest.exe"));
+        assert!(enforce(&ticked, &mut spared, &mut BTreeSet::new()).contains("kolibritest.exe"));
         blocked.wait().unwrap();
         let mut allowed = start();
-        assert!(enforce(&BTreeSet::new(), &mut spared).is_empty() && find().is_some());
+        assert!(enforce(&BTreeSet::new(), &mut spared, &mut BTreeSet::new()).is_empty() && find().is_some());
         allowed.kill().unwrap();
         allowed.wait().unwrap();
         ultra_to_lean();

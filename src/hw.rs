@@ -11,6 +11,17 @@ use windows::core::{BSTR, Error, GUID, HSTRING, Result, w};
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Profile { Quiet, Normal, Boost }
 
+impl Profile {
+    const NAMES: [(Profile, &str); 3] = [(Profile::Quiet, "leise"), (Profile::Normal, "normal"), (Profile::Boost, "boost")];
+
+    /// The profile chosen last, to be set again after sign-in.
+    pub fn load() -> Option<Self> { Self::parse(&std::fs::read_to_string(crate::procs::data_file("profil.txt")).ok()?) }
+    fn parse(text: &str) -> Option<Self> { Self::NAMES.iter().find(|(_, n)| *n == text.trim()).map(|(p, _)| *p) }
+    pub fn save(self) -> std::io::Result<()> {
+        crate::procs::save("profil.txt", Self::NAMES.iter().find(|(p, _)| *p == self).unwrap().1)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Fan { Auto, Quiet, Curve, Fixed(u8), Max }
 
@@ -262,6 +273,7 @@ mod tests {
 
     #[test]
     fn profile_is_recognised_from_values() {
+        assert_eq!(["leise", "boost\n", "x"].map(Profile::parse), [Some(Profile::Quiet), Some(Profile::Boost), None]);
         assert_eq!(infer(OVERLAY_BALANCED, false, true), Some(Profile::Normal));
         assert_eq!(infer(OVERLAY_SAVER, false, false), Some(Profile::Quiet));
         assert_eq!(infer(OVERLAY_BEST, true, true), Some(Profile::Boost));

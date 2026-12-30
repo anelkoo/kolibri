@@ -1,6 +1,8 @@
 # Kolibri
 
-Kleine Tray-App für Gigabyte-Laptops, als sparsamer Ersatz für das Gigabyte Control Center (GCC). Ein Prozess, rund 240 Handles, eine einzelne EXE mit etwa 350 KB.
+Kleine App für Gigabyte-Laptops, als sparsamer Ersatz für das Gigabyte Control Center (GCC). Ein Prozess, rund 205 Handles im Tray und 240 mit offenem Fenster, eine einzelne EXE mit etwa 450 KB.
+
+Ein Klick auf das Symbol neben der Uhr öffnet ein kleines Fenster zum schnellen Umschalten. Das große Fenster öffnest du von dort oder über das Startmenü.
 
 Entwickelt und getestet nur auf einem AORUS 15X ASF mit Windows 11. Andere Modelle können auf dieselben Befehle anders reagieren.
 
@@ -14,15 +16,26 @@ Entwickelt und getestet nur auf einem AORUS 15X ASF mit Windows 11. Andere Model
 | Schlank | Beendet die angehakten Programme und Dienste, sie dürfen aber wieder starten |
 | Ultra | Beendet sie und verhindert jeden neuen Start, bis das Häkchen weg ist |
 
+Die Programmliste hat eine Suche (Strg+F) und ist nach Kategorien und von A bis Z sortiert:
+
+| Kategorie | Was darin steht |
+|---|---|
+| Eigene | EXE-Dateien und ganze Ordner, die du selbst hinzugefügt hast |
+| Unbedenklich | Starter, Updater, Statistik |
+| Mit Vorsicht | normale Programme, vorher Arbeit speichern |
+| Nicht empfohlen | Dienste, Sicherheit, VPN und Ähnliches, kann Funktionen stören |
+
 Beim Ausschalten startet Kolibri die beendeten Programme wieder, ohne Adminrechte.
 
 ## Gut zu wissen
 
 - Windows, Treiber, Audio und Defender lassen sich nicht auswählen.
+- Die Kategorie ist eine Einschätzung nach Namen und Art. Unbekannte Programme stehen unter „Mit Vorsicht“, unbekannte Dienste unter „Nicht empfohlen“.
+- Ein eigener Ordner gilt für alles darin, auch für Unterordner. Zu große Ordner wie `C:\` oder `C:\Program Files` nimmt Kolibri nicht an.
 - Programme werden erst normal geschlossen. Bleibt ein Fenster offen, etwa wegen ungespeicherter Arbeit, lässt Kolibri das Programm in Ruhe.
 - Die Startsperre im Ultra-Modus prüft jede Sekunde. Ein gesperrtes Programm kann also kurz aufblitzen. Sie wirkt nur, solange Kolibri läuft.
 - Hilfsprozesse eines laufenden Programms, etwa `node` unter einem Editor, startet Kolibri nicht selbst neu. Das macht das jeweilige Programm.
-- Das GCC startet weiterhin bei der Anmeldung und kann bis zur ersten Änderung in Kolibri eigene Werte setzen.
+- Dein zuletzt gewähltes Profil setzt Kolibri nach der Anmeldung und nach dem Standby neu, 60 Sekunden nach der Anmeldung noch einmal. Dabei beendet es das GCC.
 - Beim Beenden im Profil Leise schaltet Kolibri den CPU-Turbo wieder ein.
 - Die Temperaturwache kennt nur die CPU, eine GPU-Temperatur meldet die Schnittstelle nicht.
 - Die eigene Kurve liegt in der Firmware und läuft ohne Kolibri weiter. Punkte ziehst du mit der Maus, mit den Pfeiltasten geht es auch. Die Temperaturen sind fest (alle 3 °C von 50 bis 89), einstellbar ist die Drehzahl.
@@ -31,19 +44,28 @@ Beim Ausschalten startet Kolibri die beendeten Programme wieder, ohne Adminrecht
 - Eine feste Drehzahl endet ab 90 °C CPU-Temperatur und beim Beenden der App. Dann regelt wieder die Automatik.
 - Sobald du etwas an Leistung, Lüfter oder Akku änderst, beendet Kolibri das GCC. Beim Beenden von Kolibri startet es wieder.
 
-## Bauen und einrichten
+## Einrichten
+
+1. `kolibri-v0.1.0.zip` vom [Release](https://github.com/anelkoo/kolibri/releases) entpacken.
+2. PowerShell als Administrator im entpackten Ordner öffnen und ausführen:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+Das kopiert Kolibri nach `C:\Program Files\Kolibri`, legt einen Eintrag im Startmenü an und startet es künftig bei der Anmeldung im Tray.
+
+## Selbst bauen
 
 ```powershell
 cargo test
 cargo build --release
 ```
 
-`install.ps1` in einer PowerShell mit Adminrechten kopiert die EXE nach `C:\Program Files\Kolibri` und startet sie künftig bei der Anmeldung:
+Danach in einer PowerShell mit Adminrechten:
 
 ```powershell
 .\install.ps1 -Exe .\target\release\kolibri.exe
 ```
 
 Der Test mit `cargo test -- --ignored` braucht Adminrechte. Er schließt und startet nur ein eigenes Testprogramm.
-
-Noch offen: Tastaturbeleuchtung.
