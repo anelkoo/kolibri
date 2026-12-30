@@ -1,4 +1,5 @@
 #![windows_subsystem = "windows"]
+mod curve;
 mod hw;
 mod procs;
 
@@ -28,6 +29,7 @@ const TIMER_BLOCK: usize = 3;
 
 const QUIET: i32 = 10; const NORMAL: i32 = 11; const BOOST: i32 = 12;
 const FAN_AUTO: i32 = 20; const FAN_FIXED: i32 = 21; const FAN_MAX: i32 = 22; const FAN_SLIDER: i32 = 23;
+const FAN_CURVE: i32 = 24; const FAN_CHART: i32 = 25; const FAN_RESET: i32 = 26;
 const CHARGE_SLIDER: i32 = 30;
 const LEAN_OFF: i32 = 40; const LEAN: i32 = 41; const ULTRA: i32 = 42; const LEAN_LIST: i32 = 43; const LEAN_HINT: i32 = 44;
 const OPEN: i32 = 50; const QUIT: i32 = 51;
@@ -37,6 +39,9 @@ const FAN_LABEL: i32 = 64; const CHARGE_LABEL: i32 = 65; const PROFILE_HINT: i32
 const SS_RIGHT: u32 = 2;
 const WIDTH: i32 = 420;
 const HEIGHT: i32 = 664;
+/// Extra height while the fan curve is shown.
+const CHART_EXTRA: i32 = 138;
+const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_OVERLAPPED.0 | WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0 | WS_CLIPCHILDREN.0);
 
 #[derive(Clone, Copy)]
 struct Colors { back: COLORREF, control: COLORREF, text: COLORREF, muted: COLORREF, accent: COLORREF, on_accent: COLORREF, dark: bool }
@@ -75,6 +80,13 @@ struct App {
     mode: Mode,
     spared: BTreeSet<u32>,
     closed_gcc: bool,
+    curve: curve::Curve,
+    /// The point selected in the chart.
+    point: usize,
+    /// What the firmware has stored, None if GCC may have changed it.
+    stored: Option<curve::Curve>,
+    /// Whether the chart is shown instead of the slider.
+    chart: bool,
     colors: Colors,
     fonts: Vec<HFONT>,
     icon: HICON,
@@ -124,9 +136,10 @@ impl App {
         self.show_status();
     }
 
-    fn show_status(&self) {
+    fn show_status(&mut self) {
         let on = self.status.is_some();
-        for id in [QUIET, NORMAL, BOOST, FAN_AUTO, FAN_FIXED, FAN_MAX, CHARGE_SLIDER] { self.enable(id, on); }
+        for id in [QUIET, NORMAL, BOOST, FAN_AUTO, FAN_CURVE, FAN_FIXED, FAN_MAX, CHARGE_SLIDER] { self.enable(id, on); }
+        self.show_chart(matches!(self.status, Some(Status { fan: Fan::Curve, .. })));
         let check = |id, yes: bool| { self.send(id, BM_SETCHECK, yes as usize, 0); };
         for (id, p) in [(QUIET, Profile::Quiet), (NORMAL, Profile::Normal), (BOOST, Profile::Boost)] { check(id, self.profile == Some(p)); }
         self.text(PROFILE_HINT, match self.profile {
@@ -146,6 +159,7 @@ impl App {
         self.text(TEMP, &format!("{} °C", s.cpu_temp));
         self.text(RPM, &format!("Lüfter {} und {} U/min", procs::thousands(s.rpm.0 as u32), procs::thousands(s.rpm.1 as u32)));
         check(FAN_AUTO, matches!(s.fan, Fan::Auto | Fan::Quiet));
+        check(FAN_CURVE, s.fan == Fan::Curve);
         check(FAN_FIXED, matches!(s.fan, Fan::Fixed(_)));
         check(FAN_MAX, s.fan == Fan::Max);
         self.enable(FAN_SLIDER, matches!(s.fan, Fan::Fixed(_)));
@@ -158,14 +172,23 @@ impl App {
     }
 
     fn slider_labels(&self) {
-        self.text(FAN_LABEL, &format!("Feste Drehzahl: {} %", self.slider(FAN_SLIDER)));
+        let point = format!("Bei {} °C: {} %", curve::TEMPS[self.point], self.curve[self.point]);
+        self.text(FAN_LABEL, &if self.chart { point.clone() } else { format!("Feste Drehzahl: {} %", self.slider(FAN_SLIDER)) });
+        self.text(FAN_CHART, &format!("Lüfterkurve. {point}")); // read out by screen readers
         self.text(CHARGE_LABEL, &format!("Laden bis {} %", self.slider(CHARGE_SLIDER)));
+    }
+
+    /// GCC would overwrite our values, so it is closed as soon as this app sets one.
+    fn take_control(&mut self) {
+        if self.elevated && procs::close_gcc() {
+            self.closed_gcc = true;
+            self.stored = None;
+        }
     }
 
     /// Writes to the laptop, then shows what it really reports afterwards.
     fn apply(&mut self, what: &str, f: impl FnOnce(&Gigabyte) -> windows::core::Result<()>) {
-        // GCC would overwrite our values, so it is closed as soon as this app takes control.
-        if !self.closed_gcc && self.elevated { self.closed_gcc = procs::close_gcc(); }
+        self.take_control();
         let r = self.gigabyte().and_then(f);
         self.text(MESSAGE, "");
         self.refresh();
@@ -173,6 +196,63 @@ impl App {
         unsafe {
             if matches!(self.status, Some(Status { fan: Fan::Fixed(_), .. })) { SetTimer(Some(self.hwnd), TIMER_FAN_GUARD, 3000, None); }
             else { let _ = KillTimer(Some(self.hwnd), TIMER_FAN_GUARD); }
+        }
+    }
+
+    /// Swaps slider and chart and fits the window height to it.
+    fn show_chart(&mut self, on: bool) {
+        if self.chart == on { return; }
+        self.chart = on;
+        unsafe {
+            for (id, visible) in [(FAN_SLIDER, !on), (FAN_CHART, on), (FAN_RESET, on)] { let _ = ShowWindow(self.item(id), if visible { SW_SHOWNA } else { SW_HIDE }); }
+            self.layout();
+            let dpi = GetDpiForWindow(self.hwnd);
+            let height = HEIGHT + if on { CHART_EXTRA } else { 0 };
+            let (mut r, mut new, mut work) = (RECT::default(), RECT { bottom: height * dpi as i32 / 96, ..Default::default() }, RECT::default());
+            let _ = AdjustWindowRectExForDpi(&mut new, STYLE, false, WS_EX_CONTROLPARENT, dpi);
+            let _ = GetWindowRect(self.hwnd, &mut r);
+            let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut work as *mut _ as _), Default::default());
+            let h = new.bottom - new.top;
+            // Grows and shrinks at the top if the window sits at the bottom of the screen.
+            let at_bottom = work.bottom - r.bottom < 40 * dpi as i32 / 96 || r.top + h > work.bottom;
+            let top = if at_bottom { (r.bottom - h).max(work.top) } else { r.top };
+            let _ = SetWindowPos(self.hwnd, None, r.left, top, r.right - r.left, h, SWP_NOZORDER | SWP_NOACTIVATE);
+            let _ = InvalidateRect(Some(self.hwnd), None, true);
+        }
+    }
+
+    fn edit_curve(&mut self, point: usize, percent: Option<i32>) {
+        self.point = point;
+        if let Some(p) = percent { curve::set_point(&mut self.curve, point, p); }
+        self.slider_labels();
+        unsafe { let _ = InvalidateRect(Some(self.item(FAN_CHART)), None, false); }
+    }
+
+    /// Stores the curve in the firmware and switches to it.
+    fn apply_curve(&mut self) {
+        self.take_control(); // may clear `stored`
+        let (c, known) = (self.curve, self.stored.take());
+        let mut ok = false;
+        self.apply("Lüfterkurve", |g| {
+            g.store_curve(&c, known)?;
+            ok = true;
+            g.set_fan(Fan::Curve)
+        });
+        if ok { self.stored = Some(c); }
+        self.remember_fan();
+    }
+
+    /// Notes whether the curve is in use, so it comes back after a restart.
+    fn remember_fan(&self) {
+        let Some(s) = self.status else { return };
+        if let Err(e) = curve::save(&self.curve, s.fan == Fan::Curve) { self.text(MESSAGE, &format!("Lüfterkurve nicht gespeichert: {e}")); }
+    }
+
+    /// After sign-in and standby the firmware may be back on its automatic.
+    fn restore_curve(&mut self) {
+        if self.elevated && curve::load().1 {
+            self.stored = None;
+            self.apply_curve();
         }
     }
 
@@ -264,10 +344,13 @@ impl App {
             BOOST => self.apply("Profil Boost", |g| g.set_profile(Profile::Boost)),
             FAN_AUTO => {
                 let curve = if self.profile == Some(Profile::Quiet) { Fan::Quiet } else { Fan::Auto };
-                self.apply("Lüfterautomatik", |g| g.set_fan(curve))
+                self.apply("Lüfterautomatik", |g| g.set_fan(curve));
+                self.remember_fan();
             }
-            FAN_FIXED => { let p = self.slider(FAN_SLIDER); self.apply("Feste Drehzahl", |g| g.set_fan(Fan::Fixed(p.min(99)))) }
-            FAN_MAX => self.apply("Volle Drehzahl", |g| g.set_fan(Fan::Max)),
+            FAN_CURVE => self.apply_curve(),
+            FAN_RESET => { self.curve = curve::DEFAULT; self.edit_curve(self.point, None); self.apply_curve(); }
+            FAN_FIXED => { let p = self.slider(FAN_SLIDER); self.apply("Feste Drehzahl", |g| g.set_fan(Fan::Fixed(p.min(99)))); self.remember_fan(); }
+            FAN_MAX => { self.apply("Volle Drehzahl", |g| g.set_fan(Fan::Max)); self.remember_fan(); }
             LEAN_OFF => self.switch(Mode::Off),
             LEAN => self.switch(Mode::Lean),
             ULTRA => self.switch(Mode::Ultra),
@@ -293,7 +376,8 @@ impl App {
             let dpi = GetDpiForWindow(self.hwnd) as i32;
             let s = |v: i32| v * dpi / 96;
             let font = |px: i32, weight: i32| CreateFontW(-s(px), 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Segoe UI Variable Text"));
-            let fonts = vec![font(14, 400), font(14, 600), font(36, 600)];
+            let fonts = vec![font(14, 400), font(14, 600), font(36, 600), font(12, 400)];
+            let extra = if self.chart { CHART_EXTRA } else { 0 };
             let (l, r) = (24, WIDTH - 24);
             let third = (r - l) / 3;
             let place = |id: i32, x, y, w, h, f: usize| {
@@ -308,20 +392,23 @@ impl App {
             for (i, id) in [QUIET, NORMAL, BOOST].into_iter().enumerate() { place(id, l + third * i as i32, 104, third, 36, 0); }
             place(PROFILE_HINT, l, 146, r - l, 20, 0);
             place(HEADING + 1, l, 184, 200, 20, 1);
-            for (i, id) in [FAN_AUTO, FAN_FIXED, FAN_MAX].into_iter().enumerate() { place(id, l + third * i as i32, 208, third, 36, 0); }
+            let quarter = (r - l) / 4;
+            for (i, id) in [FAN_AUTO, FAN_CURVE, FAN_FIXED, FAN_MAX].into_iter().enumerate() { place(id, l + quarter * i as i32, 208, quarter, 36, 0); }
+            place(FAN_RESET, r - 124, 252, 124, 28, 0);
+            place(FAN_CHART, l, 286, r - l, 138, 3);
             place(FAN_LABEL, l, 256, 160, 20, 0);
             place(FAN_SLIDER, l + 160, 252, r - l - 160, 28, 0);
-            place(HEADING + 2, l, 298, 200, 20, 1);
-            place(CHARGE_LABEL, l, 326, 160, 20, 0);
-            place(CHARGE_SLIDER, l + 160, 322, r - l - 160, 28, 0);
-            place(HEADING + 3, l, 368, r - l, 20, 1);
-            for (i, id) in [LEAN_OFF, LEAN, ULTRA].into_iter().enumerate() { place(id, l + third * i as i32, 392, third, 36, 0); }
-            place(LEAN_HINT, l, 434, r - l, 20, 0);
-            place(HEADING + 4, l, 466, 212, 20, 1);
-            place(COL_COUNT, l + 212, 466, 60, 20, 0);
-            place(COL_HANDLES, l + 278, 466, 66, 20, 0);
-            place(LEAN_LIST, l, 490, r - l, 122, 0);
-            place(MESSAGE, l, 618, r - l, 40, 0);
+            place(HEADING + 2, l, 298 + extra, 200, 20, 1);
+            place(CHARGE_LABEL, l, 326 + extra, 160, 20, 0);
+            place(CHARGE_SLIDER, l + 160, 322 + extra, r - l - 160, 28, 0);
+            place(HEADING + 3, l, 368 + extra, r - l, 20, 1);
+            for (i, id) in [LEAN_OFF, LEAN, ULTRA].into_iter().enumerate() { place(id, l + third * i as i32, 392 + extra, third, 36, 0); }
+            place(LEAN_HINT, l, 434 + extra, r - l, 20, 0);
+            place(HEADING + 4, l, 466 + extra, 212, 20, 1);
+            place(COL_COUNT, l + 212, 466 + extra, 60, 20, 0);
+            place(COL_HANDLES, l + 278, 466 + extra, 66, 20, 0);
+            place(LEAN_LIST, l, 490 + extra, r - l, 122, 0);
+            place(MESSAGE, l, 618 + extra, r - l, 40, 0);
             for (col, w) in [212, 66, 72].into_iter().enumerate() { self.send(LEAN_LIST, LVM_SETCOLUMNWIDTH, col, s(w) as isize); }
             for f in std::mem::replace(&mut self.fonts, fonts) { let _ = DeleteObject(f.into()); }
         }
@@ -460,7 +547,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             WM_NOTIFY => {
                 let h = &*(lp.0 as *const NMHDR);
                 let id = h.idFrom as i32;
-                if h.code == NM_CUSTOMDRAW && [QUIET, NORMAL, BOOST, FAN_AUTO, FAN_FIXED, FAN_MAX, LEAN_OFF, LEAN, ULTRA].contains(&id) {
+                if h.code == NM_CUSTOMDRAW && [QUIET, NORMAL, BOOST, FAN_AUTO, FAN_CURVE, FAN_FIXED, FAN_MAX, FAN_RESET, LEAN_OFF, LEAN, ULTRA].contains(&id) {
                     let d = &*(lp.0 as *const NMCUSTOMDRAW);
                     // Also needed while the app state is busy, so the colours are read without it if necessary.
                     if d.dwDrawStage == CDDS_PREPAINT { draw_button(app(|a| a.colors).unwrap_or_else(colors), d); return LRESULT(CDRF_SKIPDEFAULT as isize); }
@@ -498,6 +585,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 _ => {}
             },
             WM_SETTINGCHANGE => { app(|a| a.restyle()); }
+            WM_POWERBROADCAST => {
+                if wp.0 as u32 == PBT_APMRESUMEAUTOMATIC { app(|a| a.restore_curve()); }
+                return LRESULT(1);
+            }
             WM_DPICHANGED => {
                 let r = &*(lp.0 as *const RECT);
                 let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -545,8 +636,7 @@ fn main() -> windows::core::Result<()> {
         let icon = CreateIconFromResourceEx(include_bytes!("../assets/icon.png"), true, 0x30000, 0, 0, LR_DEFAULTCOLOR)?;
         let wc = WNDCLASSW { lpfnWndProc: Some(window_proc), hInstance: instance, lpszClassName: class, hIcon: icon, hCursor: LoadCursorW(None, IDC_ARROW)?, ..Default::default() };
         RegisterClassW(&wc);
-        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
-        let hwnd = CreateWindowExW(WS_EX_CONTROLPARENT, class, w!("Kolibri"), style, 0, 0, 0, 0, None, None, Some(instance), None)?;
+        let hwnd = CreateWindowExW(WS_EX_CONTROLPARENT, class, w!("Kolibri"), STYLE, 0, 0, 0, 0, None, None, Some(instance), None)?;
 
         let child = |class: PCWSTR, text: PCWSTR, style: u32, id: i32| {
             CreateWindowExW(WINDOW_EX_STYLE(0), class, text, WS_CHILD | WS_VISIBLE | WINDOW_STYLE(style), 0, 0, 0, 0, Some(hwnd), Some(HMENU(id as _)), Some(instance), None)
@@ -561,10 +651,15 @@ fn main() -> windows::core::Result<()> {
         child(WC_STATICW, w!(""), group, PROFILE_HINT)?;
         child(WC_STATICW, w!("Lüfter"), group, HEADING + 1)?;
         child(WC_BUTTONW, w!("Automatik"), segment | group | tab, FAN_AUTO)?;
+        child(WC_BUTTONW, w!("Kurve"), segment, FAN_CURVE)?;
         child(WC_BUTTONW, w!("Fest"), segment, FAN_FIXED)?;
         child(WC_BUTTONW, w!("Maximum"), segment, FAN_MAX)?;
         child(WC_STATICW, w!(""), group, FAN_LABEL)?;
         child(TRACKBAR_CLASSW, w!("Feste Drehzahl"), tab | TBS_NOTICKS, FAN_SLIDER)?;
+        child(WC_BUTTONW, w!("Zurücksetzen"), tab | BS_PUSHBUTTON as u32, FAN_RESET)?;
+        curve::register(instance)?;
+        child(w!("KolibriKurve"), w!("Lüfterkurve"), tab, FAN_CHART)?;
+        for id in [FAN_RESET, FAN_CHART] { let _ = ShowWindow(GetDlgItem(Some(hwnd), id)?, SW_HIDE); }
         child(WC_STATICW, w!("Akku"), group, HEADING + 2)?;
         child(WC_STATICW, w!(""), 0, CHARGE_LABEL)?;
         child(TRACKBAR_CLASSW, w!("Ladelimit"), tab | TBS_NOTICKS, CHARGE_SLIDER)?;
@@ -580,7 +675,7 @@ fn main() -> windows::core::Result<()> {
 
         let dpi = GetDpiForWindow(hwnd);
         let mut r = RECT { left: 0, top: 0, right: WIDTH * dpi as i32 / 96, bottom: HEIGHT * dpi as i32 / 96 };
-        AdjustWindowRectExForDpi(&mut r, style, false, WS_EX_CONTROLPARENT, dpi)?;
+        AdjustWindowRectExForDpi(&mut r, STYLE, false, WS_EX_CONTROLPARENT, dpi)?;
         let mut work = RECT::default();
         SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut work as *mut _ as _), Default::default())?;
         let (w, h, gap) = (r.right - r.left, r.bottom - r.top, 12 * dpi as i32 / 96);
@@ -588,7 +683,7 @@ fn main() -> windows::core::Result<()> {
 
         APP.with(|a| *a.borrow_mut() = Some(App {
             hwnd, elevated, gb: None, status: None, profile: None, ticked: procs::load_ticked(), rows: vec![], lean_busy: false, mode: procs::mode(), spared: BTreeSet::new(),
-            closed_gcc: false, colors: colors(), fonts: vec![], icon,
+            closed_gcc: false, curve: curve::load().0, point: 5, stored: None, chart: false, colors: colors(), fonts: vec![], icon,
         }));
         app(|a| {
             a.send(FAN_SLIDER, TBM_SETRANGE, 0, (hw::FAN_MIN_PERCENT as isize) | (99 << 16));
@@ -607,6 +702,7 @@ fn main() -> windows::core::Result<()> {
             a.tray(NIM_ADD);
             // A fixed speed left behind by a crash gets its watchdog back.
             a.refresh();
+            a.restore_curve();
             if matches!(a.status, Some(Status { fan: Fan::Fixed(_), .. })) { SetTimer(Some(hwnd), TIMER_FAN_GUARD, 3000, None); }
             // Closes politely what started before this app did, then the block takes over.
             if a.mode == Mode::Ultra { a.switch(Mode::Ultra); }

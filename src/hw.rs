@@ -1,4 +1,5 @@
 //! Gigabyte firmware (WMI) and Windows power settings.
+use crate::curve::{Curve, POINTS, TEMPS};
 use windows::Win32::Security::PSECURITY_DESCRIPTOR;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Power::*;
@@ -11,7 +12,7 @@ use windows::core::{BSTR, Error, GUID, HSTRING, Result, w};
 pub enum Profile { Quiet, Normal, Boost }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Fan { Auto, Quiet, Fixed(u8), Max }
+pub enum Fan { Auto, Quiet, Curve, Fixed(u8), Max }
 
 #[derive(Clone, Copy, Debug)]
 pub struct Status {
@@ -29,8 +30,9 @@ pub const FAN_MIN_PERCENT: u8 = 30;
 pub const FAN_GUARD_TEMP: u16 = 90;
 
 pub fn percent_to_duty(p: u8) -> u8 {
-    ((p.clamp(FAN_MIN_PERCENT, 100) as u32 * DUTY_MAX + 50) / 100) as u8
+    duty(p.clamp(FAN_MIN_PERCENT, 100))
 }
+fn duty(p: u8) -> u8 { ((p as u32 * DUTY_MAX + 50) / 100) as u8 }
 pub fn duty_to_percent(d: u8) -> u8 {
     ((d as u32 * 100 + DUTY_MAX / 2) / DUTY_MAX).min(100) as u8
 }
@@ -113,14 +115,14 @@ impl Gigabyte {
     }
 
     fn set(&self, method: &str, value: u8) -> Result<()> {
-        let args = set_args(&self.svc, method, value)?;
+        let args = set_args(&self.svc, method, &[("Data", value)])?;
         unsafe { self.svc.ExecMethod(&self.set, &BSTR::from(method), WBEM_GENERIC_FLAG_TYPE(0), None, &args, None, None) }
     }
 
     pub fn status(&self) -> Result<Status> {
         let fan = if self.get("GetFixedFanStatus")? == 1 {
             match duty_to_percent(self.get("GetFixedFanSpeed")? as u8) { 100 => Fan::Max, p => Fan::Fixed(p) }
-        } else if self.get("GetAutoFanStatus")? == 1 { Fan::Auto } else { Fan::Quiet };
+        } else if self.get("GetStepFanStatus")? == 1 { Fan::Curve } else if self.get("GetAutoFanStatus")? == 1 { Fan::Auto } else { Fan::Quiet };
         Ok(Status {
             cpu_temp: self.get("getCpuTemp")?,
             // The firmware returns the two RPM bytes in swapped order.
@@ -145,7 +147,7 @@ impl Gigabyte {
         win32(unsafe { PowerSetActiveOverlayScheme(overlay) })?;
         // A speed the user fixed stays; otherwise the firmware curve follows the profile.
         match self.status()?.fan {
-            Fan::Fixed(_) | Fan::Max => Ok(()),
+            Fan::Fixed(_) | Fan::Max | Fan::Curve => Ok(()),
             _ => self.set_fan(if p == Profile::Quiet { Fan::Quiet } else { Fan::Auto }),
         }
     }
@@ -156,6 +158,14 @@ impl Gigabyte {
                 // Try all three even if one fails, so the fans never stay half switched.
                 let r = [self.set("SetFixedFanStatus", 0), self.set("SetStepFanStatus", 0), self.set("SetAutoFanStatus", (f == Fan::Auto) as u8)];
                 return r.into_iter().collect();
+            }
+            Fan::Curve => {
+                // The firmware follows the stored curve on its own from here on.
+                let r = self.set("SetFixedFanStatus", 0)
+                    .and_then(|_| self.set("SetAutoFanStatus", 0))
+                    .and_then(|_| self.set("SetStepFanStatus", 1));
+                if r.is_err() { let _ = self.set_fan(Fan::Auto); }
+                return r;
             }
             Fan::Fixed(p) => p,
             Fan::Max => 100,
@@ -169,22 +179,33 @@ impl Gigabyte {
         r
     }
 
+    /// Stores the points that differ from `known`, the curve the firmware already has.
+    pub fn store_curve(&self, c: &Curve, known: Option<Curve>) -> Result<()> {
+        for i in (0..POINTS).filter(|i| known.is_none_or(|k| k[*i] != c[*i])) {
+            let args = set_args(&self.svc, "SetFanIndexValue", &[("Index", i as u8), ("Temperture", TEMPS[i]), ("Value", duty(c[i]))])?;
+            unsafe { self.svc.ExecMethod(&self.set, &BSTR::from("SetFanIndexValue"), WBEM_GENERIC_FLAG_TYPE(0), None, &args, None, None)?; }
+        }
+        Ok(())
+    }
+
     pub fn set_charge_stop(&self, percent: u8) -> Result<()> {
         self.set("SetChargeStop", percent.clamp(60, 100))
     }
 }
 
-fn set_args(svc: &IWbemServices, method: &str, value: u8) -> Result<IWbemClassObject> {
+fn set_args(svc: &IWbemServices, method: &str, values: &[(&str, u8)]) -> Result<IWbemClassObject> {
     unsafe {
         let mut class = None;
         svc.GetObject(&BSTR::from("GB_WMIACPI_Set"), WBEM_GENERIC_FLAG_TYPE(0), None, Some(&mut class), None)?;
         let mut signature = None;
         class.ok_or_else(Error::empty)?.GetMethod(&HSTRING::from(method), 0, &mut signature, &mut None)?;
         let args = signature.ok_or_else(Error::empty)?.SpawnInstance(0)?;
-        let mut v = VARIANT::default();
-        (*v.Anonymous.Anonymous).vt = VT_UI1;
-        (*v.Anonymous.Anonymous).Anonymous.bVal = value;
-        args.Put(w!("Data"), 0, &v, 0)?;
+        for (name, value) in values {
+            let mut v = VARIANT::default();
+            (*v.Anonymous.Anonymous).vt = VT_UI1;
+            (*v.Anonymous.Anonymous).Anonymous.bVal = *value;
+            args.Put(&HSTRING::from(*name), 0, &v, 0)?;
+        }
         Ok(args)
     }
 }
@@ -234,6 +255,7 @@ mod tests {
     fn duty_matches_values_seen_in_gcc() {
         assert_eq!(percent_to_duty(100), 229);
         assert_eq!(percent_to_duty(60), 137);
+        assert_eq!([duty(25), duty(100)], [57, 229]);
         assert_eq!(percent_to_duty(0), percent_to_duty(FAN_MIN_PERCENT));
         for p in FAN_MIN_PERCENT..=100 { assert_eq!(duty_to_percent(percent_to_duty(p)), p); }
     }
@@ -254,7 +276,8 @@ mod tests {
         init_com().unwrap();
         let svc = open_namespace().unwrap();
         for m in ["SetDynamicBoostStatus", "SetFixedFanStatus", "SetStepFanStatus", "SetAutoFanStatus", "SetFixedFanSpeed", "SetChargeStop"] {
-            if let Err(e) = set_args(&svc, m, 1) { panic!("{m}: {e}"); }
+            if let Err(e) = set_args(&svc, m, &[("Data", 1)]) { panic!("{m}: {e}"); }
         }
+        set_args(&svc, "SetFanIndexValue", &[("Index", 1), ("Temperture", 50), ("Value", 57)]).unwrap();
     }
 }

@@ -175,11 +175,11 @@ unsafe extern "system" fn note_visible(hwnd: HWND, found: LPARAM) -> BOOL {
     BOOL(1)
 }
 
-fn data_file(name: &str) -> PathBuf {
+pub fn data_file(name: &str) -> PathBuf {
     PathBuf::from(std::env::var_os("ProgramData").unwrap_or_else(|| r"C:\ProgramData".into())).join("Kolibri").join(name)
 }
 
-fn save(name: &str, text: &str) -> std::io::Result<()> {
+pub fn save(name: &str, text: &str) -> std::io::Result<()> {
     let file = data_file(name);
     std::fs::create_dir_all(file.parent().unwrap())?;
     std::fs::write(file, text)
